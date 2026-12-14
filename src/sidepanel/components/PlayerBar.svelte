@@ -3,10 +3,19 @@
 
   import type { ActiveMedia } from '../../types';
   import Icon from './Icon.svelte';
+  import MediaSourceMenu from './MediaSourceMenu.svelte';
   import VideoMirror from './VideoMirror.svelte';
 
   interface Props {
     media: ActiveMedia;
+    /** Every tab with media in the window, including `media`. */
+    sources: ActiveMedia[];
+    /** Whether `media` is the source the user picked, rather than followed. */
+    pinned: boolean;
+    /** Whether the user turned the video preview on for `media`'s tab. */
+    mirrorOn: boolean;
+    onSelectSource: (tabId: number | null) => void;
+    onToggleMirror: () => void;
     onPlayPause: () => void;
     onNext: () => void;
     onPrev: () => void;
@@ -18,6 +27,11 @@
 
   let {
     media,
+    sources,
+    pinned,
+    mirrorOn,
+    onSelectSource,
+    onToggleMirror,
     onPlayPause,
     onNext,
     onPrev,
@@ -27,11 +41,13 @@
     enableVideoPreview = false,
   }: Props = $props();
 
-  // Embedded live preview of the playing tab's video, toggled by the user
-  // (off by default since mirroring has a cost). Hidden automatically for
-  // audio-only sources.
-  let showVideo = $state(false);
   let videoTransitionKey = $state(0);
+
+  // The picker is only worth showing when there is a choice to make, or a pick
+  // to undo.
+  let sourceMenuOpen = $state(false);
+  let sourceTriggerEl: HTMLButtonElement | undefined = $state();
+  const canPickSource = $derived(sources.length > 1 || pinned);
 
   // A report can briefly drop hasVideo mid-stream (ad transitions, a player
   // swapping its <video>), and unmounting the mirror on that would kill a live
@@ -39,6 +55,13 @@
   let latchedVideoTabId = $state<number | null>(null);
   let latchedHasVideo = $state(false);
   const canShowVideo = $derived(media.hasVideo || latchedHasVideo);
+
+  // Embedded live preview of the tab's video. The user turns it on per tab (off
+  // by default since mirroring has a cost), so switching the bar to another
+  // source doesn't carry it along, and coming back restores it. Never shown for
+  // audio-only sources or for DRM'd video, which can't be captured.
+  const canMirror = $derived(canShowVideo && !media.videoProtected);
+  const mirroring = $derived(enableVideoPreview && mirrorOn && canMirror);
 
   // While dragging the slider, show the local value so incoming reports (which
   // echo our own volume writes back) don't fight the drag.
@@ -53,7 +76,7 @@
   });
 
   $effect(() => {
-    if (!enableVideoPreview && showVideo) showVideo = false;
+    if (!canPickSource) sourceMenuOpen = false;
   });
 
   $effect(() => {
@@ -83,15 +106,20 @@
     onSetVolume(media.volume, !media.muted);
   }
 
-  function toggleVideo() {
-    showVideo = !showVideo;
+  function toggleMirror() {
     // Hiding drops the latch, so re-enabling later starts from what the tab
     // actually reports rather than a stale "it had video once".
-    if (!showVideo) latchedHasVideo = media.hasVideo;
+    if (mirrorOn) latchedHasVideo = media.hasVideo;
+    onToggleMirror();
+  }
+
+  function closeSourceMenu() {
+    sourceMenuOpen = false;
+    sourceTriggerEl?.focus();
   }
 
   function handlePlayPause() {
-    if (!showVideo || !canShowVideo) {
+    if (!mirroring) {
       onPlayPause();
       return;
     }
@@ -102,7 +130,7 @@
 </script>
 
 <section class="player-bar" aria-label="Media controls">
-  {#if enableVideoPreview && showVideo && canShowVideo}
+  {#if mirroring}
     <VideoMirror tabId={media.tabId} transitionKey={videoTransitionKey} />
   {/if}
 
@@ -125,18 +153,48 @@
       </span>
     </button>
 
+    {#if canPickSource}
+      <button
+        bind:this={sourceTriggerEl}
+        class="ctrl-btn source-trigger"
+        class:active={pinned}
+        onclick={() => (sourceMenuOpen = !sourceMenuOpen)}
+        title={pinned
+          ? 'Staying on this tab — choose what to control'
+          : 'Choose what to control'}
+        aria-label="Choose what to control"
+        aria-haspopup="menu"
+        aria-expanded={sourceMenuOpen}
+      >
+        {#if sources.length > 1}
+          <span class="source-count">{sources.length}</span>
+        {/if}
+        <Icon name="chevrons-up-down" size={14} />
+      </button>
+    {/if}
+
     <!-- The preview toggle follows the latch so it stays available to switch a
          mirror off after the page's video is really gone. -->
-    {#if enableVideoPreview && canShowVideo}
+    {#if enableVideoPreview && canMirror}
       <button
         class="ctrl-btn"
-        class:active={showVideo}
-        onclick={toggleVideo}
-        title={showVideo ? 'Hide video' : 'Show video'}
-        aria-label={showVideo ? 'Hide video' : 'Show video'}
-        aria-pressed={showVideo}
+        class:active={mirrorOn}
+        onclick={toggleMirror}
+        title={mirrorOn ? 'Hide video' : 'Show video'}
+        aria-label={mirrorOn ? 'Hide video' : 'Show video'}
+        aria-pressed={mirrorOn}
       >
-        <Icon name={showVideo ? 'video-off' : 'video'} size={16} />
+        <Icon name={mirrorOn ? 'video-off' : 'video'} size={16} />
+      </button>
+    {:else if enableVideoPreview && canShowVideo}
+      <!-- Not `disabled`, which would swallow the hover that explains why. -->
+      <button
+        class="ctrl-btn unavailable"
+        title="This video is protected, so it can’t be shown here"
+        aria-label="Video preview unavailable: this video is protected"
+        aria-disabled="true"
+      >
+        <Icon name="video-off" size={16} />
       </button>
     {/if}
     {#if media.hasVideo}
@@ -148,6 +206,17 @@
       >
         <Icon name="pip" size={16} />
       </button>
+    {/if}
+
+    {#if sourceMenuOpen && canPickSource}
+      <MediaSourceMenu
+        {sources}
+        activeTabId={media.tabId}
+        {pinned}
+        showMirrorSupport={enableVideoPreview}
+        onSelect={onSelectSource}
+        onClose={closeSourceMenu}
+      />
     {/if}
   </div>
 
@@ -220,6 +289,8 @@
   }
 
   .now-playing {
+    /* Anchors the source menu, which opens upward over the tab list. */
+    position: relative;
     display: flex;
     align-items: center;
     gap: 6px;
@@ -324,9 +395,29 @@
     color: var(--accent-color);
   }
 
-  .ctrl-btn:disabled {
+  .ctrl-btn:disabled,
+  .ctrl-btn.unavailable {
     opacity: 0.3;
     cursor: default;
+  }
+
+  .ctrl-btn.unavailable:hover {
+    background: none;
+    color: var(--text-secondary);
+  }
+
+  .source-trigger {
+    flex-shrink: 0;
+    gap: 1px;
+    width: auto;
+    min-width: 30px;
+    padding: 0 5px;
+  }
+
+  .source-count {
+    font-size: 11px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
   }
 
   .volume-slider {

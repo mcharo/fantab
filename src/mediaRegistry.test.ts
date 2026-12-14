@@ -12,6 +12,7 @@ function mediaState(overrides: Partial<TabMediaState> = {}): TabMediaState {
     hasMedia: true,
     isPlaying: true,
     hasVideo: false,
+    videoProtected: false,
     canNext: false,
     canPrev: false,
     volume: 1,
@@ -184,6 +185,52 @@ describe('pickActiveMediaTabId', () => {
 
     expect(pickActiveMediaTabId(records, 1, { currentTabId: 1 })).toBe(2);
   });
+
+  it('stays on the picked tab over a foreground tab playing unmuted', () => {
+    const records = new Map<number, MediaTabRecord>([
+      [1, record({ seq: 1, state: mediaState({ isPlaying: true }) })],
+      [2, record({ seq: 9, state: mediaState({ isPlaying: true }) })],
+    ]);
+
+    expect(
+      pickActiveMediaTabId(records, 1, {
+        pinnedTabId: 1,
+        currentTabId: 1,
+        activeTabId: 2,
+      }),
+    ).toBe(1);
+  });
+
+  it('stays on a paused picked tab while another tab plays', () => {
+    const records = new Map<number, MediaTabRecord>([
+      [1, record({ seq: 1, state: mediaState({ isPlaying: false }) })],
+      [2, record({ seq: 9, state: mediaState({ isPlaying: true }) })],
+    ]);
+
+    expect(
+      pickActiveMediaTabId(records, 1, { pinnedTabId: 1, currentTabId: 2 }),
+    ).toBe(1);
+  });
+
+  it('follows playback while the picked tab has no media', () => {
+    const records = new Map<number, MediaTabRecord>([
+      [2, record({ seq: 1, state: mediaState({ isPlaying: true }) })],
+      [3, record({ seq: 9, state: mediaState({ isPlaying: true }) })],
+    ]);
+
+    expect(
+      pickActiveMediaTabId(records, 1, { pinnedTabId: 1, currentTabId: 2 }),
+    ).toBe(2);
+  });
+
+  it('ignores a picked tab that now lives in another window', () => {
+    const records = new Map<number, MediaTabRecord>([
+      [1, record({ windowId: 2, seq: 9, state: mediaState({ isPlaying: true }) })],
+      [2, record({ windowId: 1, seq: 1, state: mediaState({ isPlaying: true }) })],
+    ]);
+
+    expect(pickActiveMediaTabId(records, 1, { pinnedTabId: 1 })).toBe(2);
+  });
 });
 
 describe('MediaRegistry', () => {
@@ -253,6 +300,103 @@ describe('MediaRegistry', () => {
     expect(registry.getSelection(1)).toBeNull();
   });
 
+  it('remembers a picked source per window and reports only real changes', () => {
+    const registry = new MediaRegistry();
+
+    expect(registry.getPin(1)).toBeNull();
+    expect(registry.pin(1, 7)).toBe(true);
+    expect(registry.pin(1, 7)).toBe(false);
+    expect(registry.getPin(1)).toBe(7);
+    expect(registry.getPin(2)).toBeNull();
+
+    expect(registry.pin(1, null)).toBe(true);
+    expect(registry.getPin(1)).toBeNull();
+  });
+
+  it('keeps a pick while its tab is between pages, and returns to it', () => {
+    const registry = new MediaRegistry();
+    registry.update(1, 1, mediaState({ isPlaying: true }));
+    registry.update(2, 1, mediaState({ isPlaying: true }));
+    registry.pin(1, 1);
+    registry.select(1, 1);
+
+    // The picked tab navigates: its record goes, then its page reports none.
+    registry.remove(1);
+    registry.update(1, 1, mediaState({ hasMedia: false }));
+
+    expect(registry.getPin(1)).toBe(1);
+    const pick = () =>
+      pickActiveMediaTabId(registry.getRecords(), 1, {
+        pinnedTabId: registry.getPin(1),
+        currentTabId: registry.getSelection(1),
+      });
+    expect(pick()).toBe(2);
+
+    registry.select(1, 2);
+    registry.update(1, 1, mediaState({ isPlaying: false }));
+    expect(pick()).toBe(1);
+  });
+
+  it('drops a pick when its tab is forgotten', () => {
+    const registry = new MediaRegistry();
+    registry.update(7, 1, mediaState({ isPlaying: true }));
+    registry.pin(1, 7);
+
+    expect(registry.forget(7)).toBe(true);
+
+    expect(registry.get(7)).toBeUndefined();
+    expect(registry.getPin(1)).toBeNull();
+    // Nothing left to drop.
+    expect(registry.forget(7)).toBe(false);
+  });
+
+  it('forgets a picked tab that has no media record', () => {
+    const registry = new MediaRegistry();
+    registry.pin(1, 7);
+
+    expect(registry.forget(7)).toBe(true);
+    expect(registry.getPin(1)).toBeNull();
+  });
+
+  it('moves a pick to the id that replaced its tab', () => {
+    const registry = new MediaRegistry();
+    registry.update(7, 1, mediaState({ isPlaying: false }));
+    registry.pin(1, 7);
+
+    expect(registry.replaceTab(7, 12)).toBe(true);
+
+    // The discarded tab's media is stale, but the pick follows the tab.
+    expect(registry.get(7)).toBeUndefined();
+    expect(registry.getPin(1)).toBe(12);
+    expect(registry.replaceTab(3, 4)).toBe(false);
+  });
+
+  it("lists a window's media tabs, most recently started first", () => {
+    const registry = new MediaRegistry();
+    registry.update(1, 1, mediaState({ isPlaying: true }));
+    registry.update(2, 1, mediaState({ isPlaying: false }));
+    registry.update(3, 2, mediaState({ isPlaying: true }));
+    registry.update(4, 1, mediaState({ isPlaying: true }));
+
+    expect(registry.sourceTabIds(1)).toEqual([4, 2, 1]);
+    expect(registry.sourceTabIds(null)).toEqual([4, 3, 2, 1]);
+
+    // Pausing doesn't reorder; starting again moves a tab to the front.
+    registry.update(4, 1, mediaState({ isPlaying: false }));
+    expect(registry.sourceTabIds(1)).toEqual([4, 2, 1]);
+    registry.update(2, 1, mediaState({ isPlaying: true }));
+    expect(registry.sourceTabIds(1)).toEqual([2, 4, 1]);
+  });
+
+  it('reports a change when a video becomes protected', () => {
+    const registry = new MediaRegistry();
+    registry.update(1, 1, mediaState({ hasVideo: true }));
+
+    expect(
+      registry.update(1, 1, mediaState({ hasVideo: true, videoProtected: true })),
+    ).toBe(true);
+  });
+
   it('exposes tabs with a video, playing or paused, for the row buttons', () => {
     const registry = new MediaRegistry();
     registry.update(1, 1, mediaState({ hasVideo: true, isPlaying: true }));
@@ -303,6 +447,17 @@ describe('MediaRegistry serialize/hydrate', () => {
     expect(restored.getSelection(1)).toBe(1);
   });
 
+  it('round-trips the picked source', () => {
+    const source = new MediaRegistry();
+    source.update(1, 1, mediaState({ isPlaying: true }));
+    source.pin(1, 1);
+
+    const restored = new MediaRegistry();
+    restored.hydrate(source.serialize());
+
+    expect(restored.getPin(1)).toBe(1);
+  });
+
   it('continues the recency sequence after hydrating, so new plays win', () => {
     const source = new MediaRegistry();
     source.update(1, 1, mediaState({ isPlaying: true }));
@@ -342,6 +497,7 @@ describe('buildActiveMedia', () => {
         volume: 0.4,
         muted: true,
         hasVideo: true,
+        videoProtected: true,
       }),
       'https://example.com/favicon.ico',
       'Tab title',
@@ -354,6 +510,7 @@ describe('buildActiveMedia', () => {
       faviconUrl: 'https://example.com/favicon.ico',
       isPlaying: true,
       hasVideo: true,
+      videoProtected: true,
       canNext: true,
       canPrev: false,
       volume: 0.4,

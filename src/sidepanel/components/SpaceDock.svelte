@@ -5,8 +5,10 @@
     iconForSpaceIndex,
     isSpaceIconId,
   } from '../../spaceIcons';
+  import { get } from 'svelte/store';
   import type { SpaceIcon, SpaceSummary } from '../../types';
   import { confirmDialog, promptDialog } from '../dialog';
+  import { dragState, type DragState } from '../dragState';
   import Icon from './Icon.svelte';
   import SpaceGlyph from './SpaceGlyph.svelte';
 
@@ -20,6 +22,13 @@
       updates: { name?: string; icon?: SpaceIcon },
     ) => void;
     onDeleteSpace: (spaceId: string) => void;
+    onReorderSpace: (
+      spaceId: string,
+      targetSpaceId: string,
+      position: 'before' | 'after',
+    ) => void;
+    /** A tab, selection or folder dragged from the list was dropped on a space. */
+    onDropOnSpace: (spaceId: string, drag: DragState) => void;
   }
 
   let {
@@ -29,7 +38,78 @@
     onCreateSpace,
     onUpdateSpace,
     onDeleteSpace,
+    onReorderSpace,
+    onDropOnSpace,
   }: Props = $props();
+
+  // Two kinds of drag land on a space button: another space (reorder, shown as
+  // an insertion line beside the button) and rows from the tab list (move into
+  // the space, shown by highlighting the button). Space drags are tracked here
+  // rather than read from DataTransfer, which is unreadable during dragover.
+  const SPACE_DRAG_MIME = 'application/x-fantab-space';
+  type SpaceDropMode = 'before' | 'after' | 'into';
+
+  let draggedSpaceId = $state<string | null>(null);
+  let dropTarget = $state<{ id: string; mode: SpaceDropMode } | null>(null);
+
+  function spaceDropMode(
+    event: DragEvent,
+    space: SpaceSummary,
+  ): SpaceDropMode | null {
+    if (draggedSpaceId !== null) {
+      if (draggedSpaceId === space.id) return null;
+      const rect = (event.currentTarget as HTMLElement).getBoundingClientRect();
+      return event.clientX < rect.left + rect.width / 2 ? 'before' : 'after';
+    }
+
+    // Rows already live in the active space; only other spaces are targets.
+    return get(dragState) && space.id !== activeSpaceId ? 'into' : null;
+  }
+
+  function handleSpaceDragStart(event: DragEvent, space: SpaceSummary) {
+    draggedSpaceId = space.id;
+    if (event.dataTransfer) {
+      event.dataTransfer.setData(SPACE_DRAG_MIME, space.id);
+      event.dataTransfer.effectAllowed = 'move';
+    }
+  }
+
+  function handleSpaceDragEnd() {
+    draggedSpaceId = null;
+    dropTarget = null;
+  }
+
+  function handleSpaceDragOver(event: DragEvent, space: SpaceSummary) {
+    const mode = spaceDropMode(event, space);
+    if (!mode) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
+    dropTarget = { id: space.id, mode };
+  }
+
+  function handleSpaceDragLeave(space: SpaceSummary) {
+    if (dropTarget?.id === space.id) dropTarget = null;
+  }
+
+  function handleSpaceDrop(event: DragEvent, space: SpaceSummary) {
+    const mode = spaceDropMode(event, space);
+    dropTarget = null;
+    if (!mode) return;
+    event.preventDefault();
+    event.stopPropagation();
+
+    if (mode === 'into') {
+      const drag = get(dragState);
+      dragState.set(null);
+      if (drag) onDropOnSpace(space.id, drag);
+      return;
+    }
+
+    const moving = draggedSpaceId;
+    draggedSpaceId = null;
+    if (moving) onReorderSpace(moving, space.id, mode);
+  }
 
   let editingSpaceId = $state<string | null>(null);
   let draftName = $state('');
@@ -84,7 +164,7 @@
 
     const confirmed = await confirmDialog({
       title: 'Delete space',
-      message: `Delete "${editingSpace.name}"? Pins in this space will be removed.`,
+      message: `Delete "${editingSpace.name}"? Its pins are removed, and its open tabs move to another space.`,
       confirmLabel: 'Delete',
       danger: true,
     });
@@ -190,10 +270,23 @@
         <button
           class="space-btn"
           class:active={space.id === activeSpaceId}
+          class:dragging={draggedSpaceId === space.id}
+          class:dropBefore={dropTarget?.id === space.id &&
+            dropTarget.mode === 'before'}
+          class:dropAfter={dropTarget?.id === space.id &&
+            dropTarget.mode === 'after'}
+          class:dropInto={dropTarget?.id === space.id &&
+            dropTarget.mode === 'into'}
+          draggable="true"
+          ondragstart={(event) => handleSpaceDragStart(event, space)}
+          ondragend={handleSpaceDragEnd}
+          ondragover={(event) => handleSpaceDragOver(event, space)}
+          ondragleave={() => handleSpaceDragLeave(space)}
+          ondrop={(event) => handleSpaceDrop(event, space)}
           onclick={() => onSwitchSpace(space.id)}
           ondblclick={(event) => openEditor(space, event)}
           oncontextmenu={(event) => openEditor(space, event)}
-          title={`${space.name} - double-click or right-click to edit`}
+          title={`${space.name} - double-click or right-click to edit, drag to reorder`}
           aria-label={space.name}
         >
           <SpaceGlyph icon={space.icon} size={18} />
@@ -268,6 +361,42 @@
   .space-btn.active {
     background: var(--active-bg);
     color: var(--accent-color);
+  }
+
+  .space-btn {
+    position: relative;
+  }
+
+  .space-btn.dragging {
+    opacity: 0.4;
+  }
+
+  /* Reorder: an insertion line in the gap beside the button. */
+  .space-btn.dropBefore::before,
+  .space-btn.dropAfter::after {
+    content: '';
+    position: absolute;
+    top: 5px;
+    bottom: 5px;
+    width: 2px;
+    border-radius: 1px;
+    background: var(--accent-color);
+  }
+
+  .space-btn.dropBefore::before {
+    left: -5px;
+  }
+
+  .space-btn.dropAfter::after {
+    right: -5px;
+  }
+
+  /* Rows dragged from the list: the space itself is the target. */
+  .space-btn.dropInto {
+    background: var(--active-bg);
+    color: var(--accent-color);
+    outline: 2px solid var(--accent-color);
+    outline-offset: 1px;
   }
 
   .add-space-btn {

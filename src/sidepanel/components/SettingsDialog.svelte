@@ -102,6 +102,21 @@
     const value = Number((event.currentTarget as HTMLInputElement).value);
     if (Number.isFinite(value)) onCloseAllRestoreSecondsChange(value);
   }
+
+  // Keys the panel handles itself while it has focus (not rebindable; Chrome's
+  // shortcuts page only covers the global commands).
+  const mod = navigator.platform.toLowerCase().includes('mac') ? '⌘' : 'Ctrl';
+  const PANEL_KEYS: [keys: string, action: string][] = [
+    ['/', 'Search every space and window'],
+    ['↑ ↓', 'Move the highlight'],
+    ['Enter', 'Open the highlighted row'],
+    ['Shift ↑ ↓', 'Extend the selection'],
+    [`${mod} A`, 'Select all'],
+    ['Delete', 'Close the selected tabs'],
+    ['F2', 'Rename'],
+    [`${mod} Z`, 'Undo, or reopen the last closed tab'],
+    ['Ctrl 1–9', 'Switch space'],
+  ];
 </script>
 
 <svelte:window
@@ -328,8 +343,9 @@
       <div class="group-head">
         <h3>Shortcuts</h3>
         <p class="group-desc">
-          Bind keys to switch spaces and copy the current URL. Chrome manages
-          these on its shortcuts page.
+          Bind keys to search tabs, switch or cycle spaces, move the current
+          tab between spaces, pin it, and copy its URL. Chrome manages these on
+          its shortcuts page.
         </p>
       </div>
 
@@ -338,6 +354,15 @@
           Edit keyboard shortcuts
         </button>
       </div>
+
+      <dl class="keys" aria-label="Keys inside the panel">
+        {#each PANEL_KEYS as [keys, action] (keys)}
+          <div class="key-row">
+            <dt>{keys}</dt>
+            <dd>{action}</dd>
+          </div>
+        {/each}
+      </dl>
     </section>
 
     <section class="group">
@@ -463,6 +488,31 @@
     font-weight: 700;
     letter-spacing: 0.06em;
     text-transform: uppercase;
+  }
+
+  .keys {
+    display: grid;
+    gap: 4px;
+    margin: 4px 0 0;
+    font-size: 12px;
+  }
+
+  .key-row {
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+  }
+
+  .key-row dt {
+    flex: 0 0 76px;
+    color: var(--text-primary);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  .key-row dd {
+    margin: 0;
+    color: var(--text-secondary);
   }
 
   .group-desc {

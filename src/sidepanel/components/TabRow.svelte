@@ -180,8 +180,15 @@
         ? selectionMembers.map((member) => ({
             url: member.url,
             title: member.title,
+            tabId: member.ref.kind === 'tab' ? member.ref.tabId : undefined,
           }))
-        : [{ url: tab.url, title: tab.alias ?? undefined }];
+        : [
+            {
+              url: tab.url,
+              title: tab.alias ?? undefined,
+              tabId: tab.isHomePin ? undefined : (tab.tabId ?? undefined),
+            },
+          ];
       setTabDragData(event.dataTransfer, exported);
       // Allow both an internal move and an external copy (open elsewhere).
       event.dataTransfer.effectAllowed = 'all';
@@ -266,6 +273,8 @@
   class:active={tab.isActive}
   class:copied
   class:closed={!tab.isOpen}
+  class:asleep={tab.isDiscarded}
+  data-nav-key={tab.key}
   class:dropBefore={dropPosition === 'before'}
   class:dropAfter={dropPosition === 'after'}
   draggable={tab.isOpen || tab.isHomePin}
@@ -459,6 +468,13 @@
 
   .tab-row.closed {
     opacity: 0.6;
+  }
+
+  /* Unloaded from memory: still an open tab, so the title stays full strength
+     and only the favicon goes quiet. */
+  .tab-row.asleep .favicon {
+    opacity: 0.45;
+    filter: grayscale(0.8);
   }
 
   .tab-row.copied {

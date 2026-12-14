@@ -1,10 +1,17 @@
 <script lang="ts">
-  import type {
-    BroadcastMessage,
-    ExportSpaceDataResponse,
-    RequestMessage,
+  import { tick } from 'svelte';
+  import { get } from 'svelte/store';
+  import {
+    PENDING_SEARCH_FOCUS_KEY,
+    UNDO_PRESERVING_ACTIONS,
+    type BroadcastMessage,
+    type ExportSpaceDataResponse,
+    type RequestMessage,
   } from '../messaging';
+  import { getFaviconUrl } from '../lib/url';
   import { tabMatchesQuery } from '../panelState';
+  import { formatShortAge } from '../recentlyClosed';
+  import { searchEntryMatchesQuery } from '../searchIndex';
   import {
     DEFAULT_DENSITY,
     DEFAULT_PREFERENCES,
@@ -23,13 +30,14 @@
     type PanelGroup,
     type PanelState,
     type PanelTab,
+    type SearchEntry,
     type SectionUnitRef,
     type SpaceIcon,
   } from '../types';
   import { mergeSection, type SectionEntry } from './sectionOrder';
   import { visibleGroupTabs } from '../lib/folderView';
-  import { confirmDialog, promptDialog } from './dialog';
-  import type { DragMember } from './dragState';
+  import { confirmDialog, dialogRequest, promptDialog } from './dialog';
+  import type { DragMember, DragState } from './dragState';
   import ContextMenu, {
     type ContextMenuItem,
   } from './components/ContextMenu.svelte';
@@ -41,6 +49,7 @@
   import SettingsDialog from './components/SettingsDialog.svelte';
   import SpaceDock from './components/SpaceDock.svelte';
   import TabList from './components/TabList.svelte';
+  import UndoToast from './components/UndoToast.svelte';
 
   const EMPTY_PANEL_STATE: PanelState = {
     windowId: null,
@@ -52,6 +61,9 @@
     unpinnedGroups: [],
     ungroupedTabs: [],
     activeMedia: null,
+    mediaSources: [],
+    mediaSourcePinned: false,
+    recentlyClosed: [],
   };
 
   let panelState = $state<PanelState>(EMPTY_PANEL_STATE);
@@ -71,8 +83,31 @@
   let contextMenu = $state<
     | { kind: 'tab'; tab: PanelTab; x: number; y: number }
     | { kind: 'folder'; group: PanelGroup; x: number; y: number }
+    | { kind: 'recent'; x: number; y: number }
     | null
   >(null);
+
+  // Search reaches past this list: everything in other spaces and windows,
+  // fetched while the search field is open and filtered here as you type.
+  let searchIndex = $state<SearchEntry[]>([]);
+  // Bumped to put the cursor in the search field (see Header).
+  let searchFocusSignal = $state(0);
+  const ELSEWHERE_RESULT_LIMIT = 30;
+
+  // Other windows a tab can be moved to, loaded each time a row's menu opens.
+  interface WindowTarget {
+    id: number;
+    label: string;
+    tabCount: number;
+  }
+  let windowTargets = $state<WindowTarget[]>([]);
+
+  // The "Undo" prompt shown after a destructive edit. The background holds the
+  // state to roll back to; this is only the offer, withdrawn after a few
+  // seconds or as soon as another edit makes the rollback unsafe.
+  const UNDO_TOAST_MS = 8000;
+  let undoToast = $state<{ message: string } | null>(null);
+  let undoTimer: ReturnType<typeof setTimeout> | undefined;
   let settingsOpen = $state(false);
   let settingsBusy = $state(false);
   let settingsStatus = $state<string | null>(null);
@@ -100,6 +135,11 @@
     DEFAULT_PREFERENCES.closeAllHoldToConfirm,
   );
   let enableVideoPreview = $state(DEFAULT_PREFERENCES.enableVideoPreview);
+  // Tabs whose video the user chose to mirror in the player bar. Kept per tab
+  // (and here, since the bar unmounts whenever nothing has media) so the mirror
+  // doesn't follow the bar onto a different source. Always reassigned, never
+  // mutated in place, so Svelte tracks the change.
+  let mirroredTabIds = $state<Set<number>>(new Set());
   let showPlayerControls = $state(DEFAULT_PREFERENCES.showPlayerControls);
   let mediaDebugLogging = $state(DEFAULT_PREFERENCES.mediaDebugLogging);
 
@@ -171,19 +211,40 @@
 
   const isSearching = $derived(searchOpen || searchQuery.trim().length > 0);
 
+  const elsewhereResults = $derived(
+    searchQuery.trim()
+      ? searchIndex
+          .filter((entry) => searchEntryMatchesQuery(entry, searchQuery))
+          .slice(0, ELSEWHERE_RESULT_LIMIT)
+      : [],
+  );
+
+  // Everything the arrow keys can land on, top to bottom: this list's rows,
+  // then the search hits from elsewhere.
+  const navKeys = $derived([
+    ...visibleTabs.map((tab) => tab.key),
+    ...elsewhereResults.map((entry) => entry.key),
+  ]);
+
   const activeSpace = $derived(
     panelState.spaces.find((space) => space.id === panelState.activeSpaceId) ??
       panelState.spaces[0],
   );
 
+  // The moving end of a Shift+Arrow range (the anchor is the fixed end). Null
+  // whenever the selection was last set some other way.
+  let rangeCursor: string | null = null;
+
   function selectSingle(key: string) {
     selectedKeys = new Set([key]);
     selectionAnchor = key;
+    rangeCursor = null;
   }
 
   function clearSelection() {
     selectedKeys = new Set();
     selectionAnchor = null;
+    rangeCursor = null;
   }
 
   $effect(() => {
@@ -203,7 +264,7 @@
       return;
     }
 
-    if (visibleTabs.length === 0) {
+    if (navKeys.length === 0) {
       if (selectedKeys.size > 0) selectedKeys = new Set();
       if (selectionAnchor !== null) selectionAnchor = null;
       lastActiveTabId = panelState.activeTabId;
@@ -222,15 +283,15 @@
       }
     }
 
-    // Drop any selected keys whose tabs are no longer visible.
-    const visibleKeys = new Set(visibleTabs.map((tab) => tab.key));
+    // Drop any selected keys whose rows are no longer visible.
+    const visibleKeys = new Set(navKeys);
     const pruned = [...selectedKeys].filter((key) => visibleKeys.has(key));
     if (pruned.length !== selectedKeys.size) {
       selectedKeys = new Set(pruned);
     }
 
     if (selectedKeys.size === 0) {
-      selectSingle(activeTab?.key ?? visibleTabs[0].key);
+      selectSingle(activeTab?.key ?? navKeys[0]);
     } else if (selectionAnchor === null || !visibleKeys.has(selectionAnchor)) {
       selectionAnchor =
         activeTab && selectedKeys.has(activeTab.key)
@@ -238,6 +299,63 @@
           : [...selectedKeys][0];
     }
   });
+
+  // Typing a query highlights its first hit, so Enter opens it straight away.
+  // Keyed on the query alone: a refresh mid-search must not yank the highlight
+  // back to the top.
+  let lastHighlightedQuery = '';
+  $effect(() => {
+    const query = searchQuery.trim();
+    const first = navKeys[0];
+    if (query === lastHighlightedQuery) return;
+    lastHighlightedQuery = query;
+    if (query && first) selectSingle(first);
+  });
+
+  async function refreshSearchIndex() {
+    try {
+      const entries = await sendRawMessage<SearchEntry[]>({
+        action: 'GET_SEARCH_INDEX',
+        payload: {},
+      });
+      if (Array.isArray(entries)) searchIndex = entries;
+    } catch {
+      // Search still covers this list; the wider results just stay as they were.
+    }
+  }
+
+  $effect(() => {
+    if (isSearching) void refreshSearchIndex();
+    else if (searchIndex.length > 0) searchIndex = [];
+  });
+
+  function focusSearch() {
+    searchFocusSignal += 1;
+  }
+
+  function showUndoToast(message: string) {
+    clearTimeout(undoTimer);
+    undoToast = { message };
+    undoTimer = setTimeout(() => {
+      undoToast = null;
+    }, UNDO_TOAST_MS);
+  }
+
+  function dismissUndoToast() {
+    clearTimeout(undoTimer);
+    undoTimer = undefined;
+    undoToast = null;
+  }
+
+  $effect(() => () => clearTimeout(undoTimer));
+
+  // Mirrors the background: a request that counts as a fresh edit drops the
+  // pending undo there, so the offer has to go at the same moment here.
+  function noteOutgoingRequest(message: RequestMessage) {
+    if (message.action !== 'UNDO' && !UNDO_PRESERVING_ACTIONS.has(message.action)) {
+      dismissUndoToast();
+    }
+  }
 
   async function resolvePanelWindowId(): Promise<number | null> {
     if (panelWindowResolved) return panelWindowId;
@@ -269,6 +387,7 @@
   async function sendMessage(message: RequestMessage): Promise<PanelState | null> {
     try {
       errorMessage = null;
+      noteOutgoingRequest(message);
       const windowId = await resolvePanelWindowId();
       const nextState = await chrome.runtime.sendMessage(
         scopeMessageToWindow(message, windowId),
@@ -283,6 +402,7 @@
   }
 
   async function sendRawMessage<T>(message: RequestMessage): Promise<T> {
+    noteOutgoingRequest(message);
     const windowId = await resolvePanelWindowId();
     return chrome.runtime.sendMessage(scopeMessageToWindow(message, windowId));
   }
@@ -383,6 +503,19 @@
     if (media) toggleTabPlayback(media.tabId, media.isPlaying);
   }
 
+  function selectMediaSource(tabId: number | null): void {
+    void sendMessage({ action: 'SELECT_MEDIA_SOURCE', payload: { tabId } });
+  }
+
+  function toggleMediaMirror(): void {
+    const tabId = panelState.activeMedia?.tabId;
+    if (typeof tabId !== 'number') return;
+
+    const next = new Set(mirroredTabIds);
+    if (!next.delete(tabId)) next.add(tabId);
+    mirroredTabIds = next;
+  }
+
   function mediaNext(): void {
     const tabId = panelState.activeMedia?.tabId;
     if (typeof tabId === 'number') runMediaCommand(tabId, 'nexttrack');
@@ -444,6 +577,40 @@
         payload: { homePinId: tab.homePinId },
       });
     }
+  }
+
+  // A search hit outside this list. A live tab is focused where it is (its
+  // window comes forward and switches to its space). A pin that isn't open in
+  // this window is opened here, after switching to the space it belongs to.
+  async function activateElsewhere(entry: SearchEntry) {
+    searchQuery = '';
+    searchOpen = false;
+    clearSelection();
+
+    if (entry.tabId !== null) {
+      await sendMessage({ action: 'FOCUS_TAB', payload: { tabId: entry.tabId } });
+      return;
+    }
+
+    if (entry.homePinId) {
+      await sendMessage({
+        action: 'SWITCH_SPACE',
+        payload: { spaceId: entry.spaceId },
+      });
+      await sendMessage({
+        action: 'REOPEN_HOME_PIN',
+        payload: { homePinId: entry.homePinId },
+      });
+    }
+  }
+
+  async function undoLastEdit() {
+    dismissUndoToast();
+    await sendMessage({ action: 'UNDO', payload: {} });
+  }
+
+  async function reopenClosedTab(id?: string) {
+    await sendMessage({ action: 'REOPEN_CLOSED_TAB', payload: { id } });
   }
 
   // Pull an existing tab (e.g. the downloads page opened in another space) into
@@ -580,6 +747,75 @@
       selectSingle(tab.key);
     }
     contextMenu = { kind: 'tab', tab, x, y };
+    void loadWindowTargets();
+  }
+
+  // The other windows of this profile (same incognito mode: Chrome won't move
+  // a tab across that line), labelled by the tab in front.
+  async function loadWindowTargets() {
+    try {
+      const currentId = await resolvePanelWindowId();
+      const windows = await chrome.windows.getAll({
+        populate: true,
+        windowTypes: ['normal'],
+      });
+      const incognito =
+        windows.find((candidate) => candidate.id === currentId)?.incognito ??
+        false;
+
+      windowTargets = windows
+        .filter(
+          (candidate): candidate is chrome.windows.Window & { id: number } =>
+            typeof candidate.id === 'number' &&
+            candidate.id !== currentId &&
+            candidate.incognito === incognito,
+        )
+        .map((candidate) => {
+          const tabs = candidate.tabs ?? [];
+          const front = tabs.find((tab) => tab.active);
+          return {
+            id: candidate.id,
+            label: front?.title || front?.url || 'Window',
+            tabCount: tabs.length,
+          };
+        });
+    } catch {
+      windowTargets = [];
+    }
+  }
+
+  function openRecentlyClosedMenu(x: number, y: number) {
+    contextMenu = { kind: 'recent', x, y };
+  }
+
+  function safeFaviconUrl(pageUrl: string): string {
+    try {
+      return getFaviconUrl(pageUrl);
+    } catch {
+      return '';
+    }
+  }
+
+  function recentlyClosedMenuItems(): ContextMenuItem[] {
+    const now = Date.now();
+    return [
+      ...panelState.recentlyClosed.map(
+        (entry): ContextMenuItem => ({
+          type: 'action',
+          label: entry.title,
+          faviconUrl: safeFaviconUrl(entry.url),
+          hint: formatShortAge(entry.closedAt, now),
+          onSelect: () => void reopenClosedTab(entry.id),
+        }),
+      ),
+      { type: 'separator' },
+      {
+        type: 'action',
+        label: 'Clear list',
+        onSelect: () =>
+          void sendMessage({ action: 'CLEAR_RECENTLY_CLOSED', payload: {} }),
+      },
+    ];
   }
 
   function openGroupContextMenu(group: PanelGroup, x: number, y: number) {
@@ -635,7 +871,46 @@
       );
     }
 
+    items.push(
+      { type: 'separator' },
+      {
+        type: 'action',
+        label: 'Ungroup',
+        onSelect: () => void ungroupFolder(group),
+      },
+    );
+    if (group.pinned) {
+      items.push({
+        type: 'action',
+        label: 'Delete folder and pins…',
+        danger: true,
+        onSelect: () => void deleteFolderWithPins(group),
+      });
+    }
+
     return items;
+  }
+
+  // Dissolve the folder, leaving its tabs or pins behind as loose rows.
+  async function ungroupFolder(group: PanelGroup) {
+    await sendMessage({
+      action: 'DELETE_GROUP',
+      payload: { groupId: group.id, keepMembers: true },
+    });
+  }
+
+  async function deleteFolderWithPins(group: PanelGroup) {
+    const count = group.tabs.length;
+    const confirmed = await confirmDialog({
+      title: 'Delete folder',
+      message: `Delete "${group.title}" and its ${count} ${count === 1 ? 'pin' : 'pins'}? Open tabs stay open.`,
+      confirmLabel: 'Delete',
+      danger: true,
+    });
+    if (!confirmed) return;
+
+    await sendMessage({ action: 'DELETE_GROUP', payload: { groupId: group.id } });
+    showUndoToast(`Deleted "${group.title}"`);
   }
 
   // Deferred "Close all": hide the loose tabs now, start the restore window, and
@@ -750,6 +1025,7 @@
 
   function setEnableVideoPreview(next: boolean) {
     enableVideoPreview = next;
+    if (!next) mirroredTabIds = new Set();
     persistPreferences();
   }
 
@@ -858,6 +1134,7 @@
       closeAllRestoreSeconds = DEFAULT_PREFERENCES.closeAllRestoreSeconds;
       closeAllHoldToConfirm = DEFAULT_PREFERENCES.closeAllHoldToConfirm;
       enableVideoPreview = DEFAULT_PREFERENCES.enableVideoPreview;
+      mirroredTabIds = new Set();
       showPlayerControls = DEFAULT_PREFERENCES.showPlayerControls;
       mediaDebugLogging = DEFAULT_PREFERENCES.mediaDebugLogging;
       await savePreferences(DEFAULT_PREFERENCES);
@@ -915,6 +1192,115 @@
     if (homePinIds.length === 0) return;
     clearSelection();
     await sendMessage({ action: 'REMOVE_HOME_PINS', payload: { homePinIds } });
+    showUndoToast(
+      homePinIds.length === 1
+        ? 'Pin removed'
+        : `${homePinIds.length} pins removed`,
+    );
+  }
+
+  async function removePin(tab: PanelTab) {
+    if (!tab.homePinId) return;
+    await sendMessage({
+      action: 'REMOVE_HOME_PIN',
+      payload: { homePinId: tab.homePinId },
+    });
+    showUndoToast(`Removed pin "${tab.displayName}"`);
+  }
+
+  function liveTabIds(tabs: PanelTab[]): number[] {
+    return tabs
+      .filter((tab) => tab.isOpen && tab.tabId !== null)
+      .map((tab) => tab.tabId!);
+  }
+
+  async function reloadTabs(tabs: PanelTab[]) {
+    const tabIds = liveTabIds(tabs);
+    if (tabIds.length === 0) return;
+    await sendMessage({ action: 'RELOAD_TABS', payload: { tabIds } });
+  }
+
+  async function duplicateTabs(tabs: PanelTab[]) {
+    const tabIds = liveTabIds(tabs);
+    if (tabIds.length === 0) return;
+    await sendMessage({ action: 'DUPLICATE_TABS', payload: { tabIds } });
+  }
+
+  // Chrome won't unload the tab in front, and an unloaded tab can't be again.
+  function sleepableTabs(tabs: PanelTab[]): PanelTab[] {
+    return tabs.filter(
+      (tab) =>
+        tab.isOpen && tab.tabId !== null && !tab.isActive && !tab.isDiscarded,
+    );
+  }
+
+  async function sleepTabs(tabs: PanelTab[]) {
+    const tabIds = liveTabIds(sleepableTabs(tabs));
+    if (tabIds.length === 0) return;
+    await sendMessage({ action: 'DISCARD_TABS', payload: { tabIds } });
+  }
+
+  // Plain tabs only: a home pin is available in every window already.
+  function windowMovableTabIds(tabs: PanelTab[]): number[] {
+    return liveTabIds(tabs.filter((tab) => !tab.isHomePin));
+  }
+
+  async function moveTabsToWindow(tabIds: number[], target: number | 'new') {
+    if (tabIds.length === 0) return;
+    clearSelection();
+    await sendMessage({
+      action: 'MOVE_TABS_TO_WINDOW',
+      payload: { tabIds, target },
+    });
+  }
+
+  // Every open unpinned tab of this space in this window, in list order,
+  // regardless of the search filter or collapsed folders — what "Close other
+  // tabs" and "Close tabs below" count from.
+  function unpinnedTabsInOrder(): PanelTab[] {
+    return mergeSection(
+      panelState.ungroupedTabs.filter(
+        (tab) => !(tab.tabId !== null && pendingCloseTabIds.has(tab.tabId)),
+      ),
+      panelState.unpinnedGroups,
+    ).flatMap((entry) =>
+      entry.kind === 'row' ? [entry.tab] : entry.group.tabs,
+    );
+  }
+
+  // A row dragged from the list (or a selection, or a folder) dropped on a
+  // space in the dock moves there.
+  async function dropOnSpace(spaceId: string, drag: DragState) {
+    if (drag.ref.kind === 'folder') {
+      await moveFolderToSpace(drag.ref.groupId, spaceId);
+      return;
+    }
+
+    const refs = drag.members?.map((member) => member.ref) ?? [drag.ref];
+    const tabIds: number[] = [];
+    const homePinIds: string[] = [];
+    for (const ref of refs) {
+      if (ref.kind === 'tab') tabIds.push(ref.tabId);
+      else if (ref.kind === 'pin') homePinIds.push(ref.homePinId);
+    }
+    if (tabIds.length === 0 && homePinIds.length === 0) return;
+
+    clearSelection();
+    await sendMessage({
+      action: 'MOVE_TABS_TO_SPACE',
+      payload: { spaceId, tabIds, homePinIds },
+    });
+  }
+
+  async function reorderSpace(
+    spaceId: string,
+    targetSpaceId: string,
+    position: 'before' | 'after',
+  ) {
+    await sendMessage({
+      action: 'REORDER_SPACES',
+      payload: { spaceId, targetSpaceId, position },
+    });
   }
 
   async function closeSelectedTabs(tabs: PanelTab[]) {
@@ -954,9 +1340,12 @@
     });
   }
 
-  // Open tabs dragged in from another fantab instance (or links dropped from a
-  // page) as live tabs in this window's active space.
-  async function openExternalDrop(items: { url: string; alias?: string }[]) {
+  // Bring in what was dropped from outside this list: a tab dragged over from
+  // another window's fantab moves here itself; a link dropped from a page (or a
+  // pin, or a tab from another profile) opens as a new tab in the active space.
+  async function openExternalDrop(
+    items: { url: string; alias?: string; tabId?: number }[],
+  ) {
     if (items.length === 0) return;
     await sendMessage({ action: 'OPEN_URLS', payload: { items } });
   }
@@ -1021,6 +1410,7 @@
   function moveToSubmenu(
     onSelectSpace: (spaceId: string) => void,
     folders: FolderMoveTarget[] = [],
+    windowTabIds: number[] = [],
   ): ContextMenuItem {
     const items: ContextMenuItem[] = otherSpaces().map((space) => ({
       type: 'action',
@@ -1040,6 +1430,26 @@
             void moveMembersToGroup(folder.id, folder.tabIds, folder.homePinIds),
         });
       }
+    }
+
+    // Then windows: each other window of this profile, and a new one.
+    if (windowTabIds.length > 0) {
+      if (items.length > 0) items.push({ type: 'separator' });
+      for (const target of windowTargets) {
+        items.push({
+          type: 'action',
+          label: target.label,
+          glyph: 'window',
+          hint: tabCount(target.tabCount),
+          onSelect: () => void moveTabsToWindow(windowTabIds, target.id),
+        });
+      }
+      items.push({
+        type: 'action',
+        label: 'New window',
+        glyph: 'open-in-new',
+        onSelect: () => void moveTabsToWindow(windowTabIds, 'new'),
+      });
     }
 
     return { type: 'submenu', label: 'Move to', items };
@@ -1088,12 +1498,36 @@
       });
     }
 
-    if ((movableCount > 0 && targetSpaces.length > 0) || folderTargets.length > 0) {
+    const windowTabIds = windowMovableTabIds(tabs);
+    if (
+      (movableCount > 0 && targetSpaces.length > 0) ||
+      folderTargets.length > 0 ||
+      windowTabIds.length > 0
+    ) {
       items.push(
         moveToSubmenu(
           (spaceId) => void moveSelectedTabsToSpace(tabs, spaceId),
           folderTargets,
+          windowTabIds,
         ),
+      );
+    }
+
+    if (closable.length > 0) {
+      const sleepable = sleepableTabs(tabs);
+      items.push(
+        { type: 'separator' },
+        {
+          type: 'action',
+          label: `Reload ${tabCount(closable.length)}`,
+          onSelect: () => void reloadTabs(tabs),
+        },
+        {
+          type: 'action',
+          label: `Sleep ${tabCount(sleepable.length)}`,
+          disabled: sleepable.length === 0,
+          onSelect: () => void sleepTabs(tabs),
+        },
       );
     }
 
@@ -1127,6 +1561,16 @@
       });
     }
 
+    const isLive = tab.isOpen && tab.tabId !== null;
+
+    if (isLive && !tab.isHomePin) {
+      items.push({
+        type: 'action',
+        label: 'Reload',
+        onSelect: () => void reloadTabs([tab]),
+      });
+    }
+
     if (tab.isHomePin && tab.homePinId) {
       if (tab.isOpen) {
         items.push({
@@ -1146,6 +1590,14 @@
       });
     }
 
+    if (isLive) {
+      items.push({
+        type: 'action',
+        label: 'Duplicate',
+        onSelect: () => void duplicateTabs([tab]),
+      });
+    }
+
     items.push({
       type: 'action',
       label: 'Rename…',
@@ -1153,8 +1605,11 @@
     });
 
     const folderTargets = folderMoveTargets([tab]);
+    const windowTabIds = windowMovableTabIds([tab]);
     if (
-      (targetSpaces.length > 0 || folderTargets.length > 0) &&
+      (targetSpaces.length > 0 ||
+        folderTargets.length > 0 ||
+        windowTabIds.length > 0) &&
       (tab.homePinId || tab.tabId !== null)
     ) {
       items.push({ type: 'separator' });
@@ -1171,6 +1626,7 @@
               },
             }),
           folderTargets,
+          windowTabIds,
         ),
       );
     }
@@ -1217,20 +1673,54 @@
             payload: { tabId: tab.tabId!, muted: !tab.isMuted },
           }),
       });
+      items.push({
+        type: 'action',
+        label: tab.isDiscarded ? 'Asleep' : 'Sleep tab',
+        disabled: sleepableTabs([tab]).length === 0,
+        onSelect: () => void sleepTabs([tab]),
+      });
     }
 
     items.push({ type: 'separator' });
+
+    if (isLive && !tab.isHomePin) {
+      const ordered = unpinnedTabsInOrder();
+      const position = ordered.findIndex((other) => other.key === tab.key);
+      const others = liveTabIds(ordered.filter((other) => other.key !== tab.key));
+      const below = position === -1 ? [] : liveTabIds(ordered.slice(position + 1));
+
+      items.push(
+        {
+          type: 'action',
+          label:
+            others.length > 0
+              ? `Close ${others.length} other ${others.length === 1 ? 'tab' : 'tabs'}`
+              : 'Close other tabs',
+          danger: true,
+          disabled: others.length === 0,
+          onSelect: () =>
+            void sendMessage({ action: 'CLOSE_TABS', payload: { tabIds: others } }),
+        },
+        {
+          type: 'action',
+          label:
+            below.length > 0
+              ? `Close ${tabCount(below.length)} below`
+              : 'Close tabs below',
+          danger: true,
+          disabled: below.length === 0,
+          onSelect: () =>
+            void sendMessage({ action: 'CLOSE_TABS', payload: { tabIds: below } }),
+        },
+      );
+    }
 
     if (tab.isHomePin && tab.homePinId) {
       items.push({
         type: 'action',
         label: 'Remove pin',
         danger: true,
-        onSelect: () =>
-          void sendMessage({
-            action: 'REMOVE_HOME_PIN',
-            payload: { homePinId: tab.homePinId! },
-          }),
+        onSelect: () => void removePin(tab),
       });
     }
 
@@ -1373,11 +1863,13 @@
   }
 
   async function deleteSpace(spaceId: string) {
+    const name = panelState.spaces.find((space) => space.id === spaceId)?.name;
     clearSelection();
     await sendMessage({
       action: 'DELETE_SPACE',
       payload: { spaceId },
     });
+    showUndoToast(name ? `Deleted "${name}"` : 'Space deleted');
   }
 
   function spaceShortcutIndex(event: KeyboardEvent): number | null {
@@ -1406,6 +1898,61 @@
     });
   }
 
+  function scrollNavKeyIntoView(key: string) {
+    void tick().then(() => {
+      document
+        .querySelector(`[data-nav-key="${CSS.escape(key)}"]`)
+        ?.scrollIntoView({ block: 'nearest' });
+    });
+  }
+
+  // Move the highlight one row up or down. With `extend`, the anchor stays put
+  // and the range between it and the moving end is selected (this list's rows
+  // only: search hits from elsewhere can't be acted on in bulk).
+  function moveSelection(delta: 1 | -1, extend = false) {
+    if (navKeys.length === 0) return;
+
+    if (extend && selectionAnchor) {
+      const keys = visibleTabs.map((tab) => tab.key);
+      const from = keys.indexOf(rangeCursor ?? selectionAnchor);
+      if (from === -1) return;
+      const cursor = keys[Math.min(Math.max(from + delta, 0), keys.length - 1)];
+      selectRange(selectionAnchor, cursor);
+      rangeCursor = cursor;
+      scrollNavKeyIntoView(cursor);
+      return;
+    }
+
+    const current = navKeys.indexOf(selectionAnchor ?? '');
+    const next =
+      current === -1
+        ? delta === 1
+          ? 0
+          : navKeys.length - 1
+        : Math.min(Math.max(current + delta, 0), navKeys.length - 1);
+    selectSingle(navKeys[next]);
+    scrollNavKeyIntoView(navKeys[next]);
+  }
+
+  async function activateSelection() {
+    const selectedTab = findTabByKey(selectionAnchor);
+    if (selectedTab) {
+      await activateTab(selectedTab);
+      return;
+    }
+
+    const entry = elsewhereResults.find(
+      (candidate) => candidate.key === selectionAnchor,
+    );
+    if (entry) await activateElsewhere(entry);
+  }
+
+  // Arrow keys and Enter typed in the search field drive the results.
+  function handleSearchKey(key: 'ArrowDown' | 'ArrowUp' | 'Enter') {
+    if (key === 'Enter') void activateSelection();
+    else moveSelection(key === 'ArrowDown' ? 1 : -1);
+  }
+
   async function handleKeydown(event: KeyboardEvent) {
     const spaceIndex = spaceShortcutIndex(event);
     if (spaceIndex !== null) {
@@ -1419,6 +1966,19 @@
       target instanceof HTMLInputElement ||
       target instanceof HTMLTextAreaElement ||
       target instanceof HTMLSelectElement;
+    // Cmd on macOS, Ctrl elsewhere; either is accepted on both.
+    const mod = (event.metaKey || event.ctrlKey) && !event.altKey;
+    const key = event.key.length === 1 ? event.key.toLowerCase() : event.key;
+
+    // A dialog, the settings sheet or a menu owns the keyboard while it's up.
+    const overlayOpen =
+      settingsOpen || contextMenu !== null || get(dialogRequest) !== null;
+
+    if (mod && !event.shiftKey && key === 'f' && !overlayOpen) {
+      event.preventDefault();
+      focusSearch();
+      return;
+    }
 
     if (isTextInput && event.key !== 'Escape') return;
 
@@ -1433,32 +1993,58 @@
       return;
     }
 
-    if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp' && event.key !== 'Enter') {
+    if (overlayOpen || event.isComposing) return;
+
+    if (mod && !event.shiftKey) {
+      if (key === 'a') {
+        if (visibleTabs.length === 0) return;
+        event.preventDefault();
+        selectedKeys = new Set(visibleTabs.map((tab) => tab.key));
+        selectionAnchor ??= visibleTabs[0].key;
+        rangeCursor = null;
+      } else if (key === 'z') {
+        // Undo the last destructive edit while it's on offer; otherwise bring
+        // back the tab most recently closed in this space.
+        event.preventDefault();
+        if (undoToast) await undoLastEdit();
+        else if (panelState.recentlyClosed.length > 0) await reopenClosedTab();
+      }
       return;
     }
 
-    if (visibleTabs.length === 0) return;
+    if (event.metaKey || event.ctrlKey || event.altKey) return;
 
-    event.preventDefault();
-    const currentIndex = Math.max(
-      0,
-      visibleTabs.findIndex((tab) => tab.key === selectionAnchor),
-    );
-
-    if (event.key === 'ArrowDown') {
-      selectSingle(
-        visibleTabs[Math.min(currentIndex + 1, visibleTabs.length - 1)].key,
-      );
+    if (key === '/') {
+      event.preventDefault();
+      focusSearch();
       return;
     }
 
-    if (event.key === 'ArrowUp') {
-      selectSingle(visibleTabs[Math.max(currentIndex - 1, 0)].key);
+    if (event.key === 'Delete' || event.key === 'Backspace') {
+      if (liveTabIds(selectedTabsList).length === 0) return;
+      event.preventDefault();
+      await closeSelectedTabs(selectedTabsList);
       return;
     }
 
-    const selectedTab = findTabByKey(selectionAnchor);
-    if (selectedTab) await activateTab(selectedTab);
+    if (event.key === 'F2') {
+      if (selectedTabsList.length !== 1) return;
+      event.preventDefault();
+      await renameViaDialog(selectedTabsList[0]);
+      return;
+    }
+
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      if (navKeys.length === 0) return;
+      event.preventDefault();
+      moveSelection(event.key === 'ArrowDown' ? 1 : -1, event.shiftKey);
+      return;
+    }
+
+    if (event.key === 'Enter' && navKeys.length > 0) {
+      event.preventDefault();
+      await activateSelection();
+    }
   }
 
   function flashCopied(tabId: number) {
@@ -1506,12 +2092,38 @@
     const onMessage = (message: BroadcastMessage) => {
       if (message.action === 'PANEL_STATE_UPDATED') {
         void refreshPanelState();
+        if (isSearching) void refreshSearchIndex();
       } else if (message.action === 'URL_COPIED') {
         flashCopied(message.payload.tabId);
+      } else if (message.action === 'FOCUS_SEARCH') {
+        void resolvePanelWindowId().then((windowId) => {
+          if (message.payload.windowId !== windowId) return;
+          window.focus();
+          focusSearch();
+        });
       }
     };
 
     chrome.runtime.onMessage.addListener(onMessage);
+
+    // The search shortcut may have just opened this panel, in which case its
+    // broadcast went out before we were listening; the background leaves a
+    // short-lived note for exactly that.
+    void (async () => {
+      try {
+        const windowId = await resolvePanelWindowId();
+        const stored = await chrome.storage.session.get(PENDING_SEARCH_FOCUS_KEY);
+        const pending = stored[PENDING_SEARCH_FOCUS_KEY] as
+          | { windowId: number; at: number }
+          | undefined;
+        if (!pending || pending.windowId !== windowId) return;
+
+        await chrome.storage.session.remove(PENDING_SEARCH_FOCUS_KEY);
+        if (Date.now() - pending.at < 5000) focusSearch();
+      } catch {
+        // Session storage unavailable: the shortcut just opens the panel.
+      }
+    })();
 
     return () => {
       chrome.runtime.onMessage.removeListener(onMessage);
@@ -1525,8 +2137,12 @@
   <Header
     {searchQuery}
     bind:searchOpen
+    focusSignal={searchFocusSignal}
+    hasRecentlyClosed={panelState.recentlyClosed.length > 0}
     onSearchChange={(query) => (searchQuery = query)}
+    onSearchKey={handleSearchKey}
     onOpenSettings={openSettings}
+    onOpenRecentlyClosed={openRecentlyClosedMenu}
     onCollapse={collapseSidebar}
   />
 
@@ -1564,6 +2180,8 @@
       moveMembersToGroup(groupId, members.tabIds, members.homePinIds)}
     onRemoveMembers={removeMembersFromGroup}
     onDropExternal={openExternalDrop}
+    elsewhere={elsewhereResults}
+    onActivateElsewhere={activateElsewhere}
     onCloseGroup={closeGroup}
     onPinGroup={pinGroup}
     onUnpinGroup={unpinGroup}
@@ -1581,6 +2199,11 @@
   {#if panelState.activeMedia && showPlayerControls}
     <PlayerBar
       media={panelState.activeMedia}
+      sources={panelState.mediaSources}
+      pinned={panelState.mediaSourcePinned}
+      mirrorOn={mirroredTabIds.has(panelState.activeMedia.tabId)}
+      onSelectSource={selectMediaSource}
+      onToggleMirror={toggleMediaMirror}
       onPlayPause={toggleMediaPlayback}
       onNext={mediaNext}
       onPrev={mediaPrev}
@@ -1598,6 +2221,14 @@
     />
   {/if}
 
+  {#if undoToast}
+    <UndoToast
+      message={undoToast.message}
+      onUndo={undoLastEdit}
+      onDismiss={dismissUndoToast}
+    />
+  {/if}
+
   <SpaceDock
     spaces={panelState.spaces}
     activeSpaceId={panelState.activeSpaceId}
@@ -1605,6 +2236,8 @@
     onCreateSpace={createSpace}
     onUpdateSpace={updateSpace}
     onDeleteSpace={deleteSpace}
+    onReorderSpace={reorderSpace}
+    onDropOnSpace={dropOnSpace}
   />
 
   <DownloadsFan
@@ -1620,7 +2253,9 @@
       y={contextMenu.y}
       items={contextMenu.kind === 'folder'
         ? folderContextMenuItems(contextMenu.group)
-        : contextMenuItems(contextMenu.tab)}
+        : contextMenu.kind === 'recent'
+          ? recentlyClosedMenuItems()
+          : contextMenuItems(contextMenu.tab)}
       onClose={closeContextMenu}
     />
   {/if}

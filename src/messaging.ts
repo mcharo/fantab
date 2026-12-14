@@ -15,15 +15,86 @@ export interface CreateTabMessage {
 }
 
 /**
- * Open one or more urls as live tabs in the target window's active space,
- * optionally applying a custom title (alias). Used when a fantab tab is dragged
- * in from another fantab instance (or a link is dropped from a page).
+ * Bring dropped items into the target window's active space. An item naming a
+ * live tab in another window of this profile (a row dragged over from that
+ * window's fantab) moves the real tab, keeping its page state and custom title;
+ * anything else (a link dropped from a page, a pin, a tab from another profile)
+ * opens its url as a new tab, optionally applying a custom title (alias).
  */
 export interface OpenUrlsMessage {
   action: 'OPEN_URLS';
   payload: {
-    items: { url: string; alias?: string }[];
+    items: { url: string; alias?: string; tabId?: number }[];
   } & WindowScopedPayload;
+}
+
+/**
+ * Move live tabs into another window (or a new one), landing in that window's
+ * active space. Focus follows the tabs, as with Chrome's own "Move tab to
+ * another window". Home-pin tabs are skipped: a pin opens in any window already.
+ */
+export interface MoveTabsToWindowMessage {
+  action: 'MOVE_TABS_TO_WINDOW';
+  payload: {
+    tabIds: number[];
+    target: number | 'new';
+  } & WindowScopedPayload;
+}
+
+/**
+ * Activate a tab wherever it lives: switch its window to the tab's space, make
+ * it the active tab, and focus that window. Used by search results that point
+ * outside the panel's own list.
+ */
+export interface FocusTabMessage {
+  action: 'FOCUS_TAB';
+  payload: { tabId: number } & WindowScopedPayload;
+}
+
+/** Everything search can reach beyond the panel's own list. */
+export interface GetSearchIndexMessage {
+  action: 'GET_SEARCH_INDEX';
+  payload: WindowScopedPayload;
+}
+
+export interface ReloadTabsMessage {
+  action: 'RELOAD_TABS';
+  payload: { tabIds: number[] } & WindowScopedPayload;
+}
+
+/** Duplicate tabs; each copy keeps its original's space, title and folder. */
+export interface DuplicateTabsMessage {
+  action: 'DUPLICATE_TABS';
+  payload: { tabIds: number[] } & WindowScopedPayload;
+}
+
+/** Unload tabs from memory (they reload when next activated). */
+export interface DiscardTabsMessage {
+  action: 'DISCARD_TABS';
+  payload: { tabIds: number[] } & WindowScopedPayload;
+}
+
+/**
+ * Reopen a recently closed tab in the space it was closed from, restoring its
+ * custom title and folder. With no id, reopens the active space's most recent.
+ */
+export interface ReopenClosedTabMessage {
+  action: 'REOPEN_CLOSED_TAB';
+  payload: { id?: string } & WindowScopedPayload;
+}
+
+export interface ClearRecentlyClosedMessage {
+  action: 'CLEAR_RECENTLY_CLOSED';
+  payload: WindowScopedPayload;
+}
+
+/**
+ * Roll back the last destructive change (removing pins, deleting a space or a
+ * pinned folder), if it's still the most recent change. A no-op otherwise.
+ */
+export interface UndoMessage {
+  action: 'UNDO';
+  payload: WindowScopedPayload;
 }
 
 export interface ActivateTabMessage {
@@ -69,6 +140,15 @@ export interface ReorderSectionMessage {
 export interface SetTabMutedMessage {
   action: 'SET_TAB_MUTED';
   payload: { tabId: number; muted: boolean } & WindowScopedPayload;
+}
+
+/**
+ * Pick the tab the player bar controls for the window, overriding the tab it
+ * would follow on its own. A null tabId returns the bar to following playback.
+ */
+export interface SelectMediaSourceMessage {
+  action: 'SELECT_MEDIA_SOURCE';
+  payload: { tabId: number | null } & WindowScopedPayload;
 }
 
 export interface CreateHomePinMessage {
@@ -200,6 +280,16 @@ export interface DeleteSpaceMessage {
   payload: { spaceId: string } & WindowScopedPayload;
 }
 
+/** Reorder a space so it lands immediately before/after another in the dock. */
+export interface ReorderSpacesMessage {
+  action: 'REORDER_SPACES';
+  payload: {
+    spaceId: string;
+    targetSpaceId: string;
+    position: 'before' | 'after';
+  } & WindowScopedPayload;
+}
+
 /**
  * Create a fantab group from a selection. A selection that includes any home
  * pins (or mixes pins and tabs) becomes a pinned group; a selection of only
@@ -281,9 +371,14 @@ export interface CloseGroupMessage {
   payload: { groupId: string } & WindowScopedPayload;
 }
 
+/**
+ * Remove a folder. An unpinned folder's tabs always stay open as loose tabs. A
+ * pinned folder's pins are removed with it unless `keepMembers` is set, in
+ * which case they stay as loose pins ("Ungroup").
+ */
 export interface DeleteGroupMessage {
   action: 'DELETE_GROUP';
-  payload: { groupId: string } & WindowScopedPayload;
+  payload: { groupId: string; keepMembers?: boolean } & WindowScopedPayload;
 }
 
 export interface LinkRoutingPolicy {
@@ -341,6 +436,19 @@ export interface UrlCopiedMessage {
   payload: { tabId: number };
 }
 
+/** Background -> panel: the search shortcut fired for this window. */
+export interface FocusSearchMessage {
+  action: 'FOCUS_SEARCH';
+  payload: { windowId: number };
+}
+
+/**
+ * Session-storage key the background sets when the search shortcut has to open
+ * the panel first: a panel that wasn't loaded yet misses the broadcast, so it
+ * checks this on mount instead. Holds `{ windowId, at }`.
+ */
+export const PENDING_SEARCH_FOCUS_KEY = 'pendingSearchFocus';
+
 export interface ExportSpaceDataResponse {
   filename: string;
   data: string;
@@ -350,12 +458,22 @@ export type RequestMessage =
   | GetPanelStateMessage
   | CreateTabMessage
   | OpenUrlsMessage
+  | MoveTabsToWindowMessage
+  | FocusTabMessage
+  | GetSearchIndexMessage
+  | ReloadTabsMessage
+  | DuplicateTabsMessage
+  | DiscardTabsMessage
+  | ReopenClosedTabMessage
+  | ClearRecentlyClosedMessage
+  | UndoMessage
   | ActivateTabMessage
   | CloseTabMessage
   | CloseTabsMessage
   | PreserveCloseFocusMessage
   | ReorderSectionMessage
   | SetTabMutedMessage
+  | SelectMediaSourceMessage
   | CreateHomePinMessage
   | CreateHomePinsMessage
   | RemoveHomePinMessage
@@ -376,6 +494,7 @@ export type RequestMessage =
   | RenameSpaceMessage
   | UpdateSpaceMessage
   | DeleteSpaceMessage
+  | ReorderSpacesMessage
   | CreateGroupMessage
   | UpdateGroupMessage
   | MoveToGroupMessage
@@ -395,10 +514,38 @@ export type ContentRequestMessage =
 export type BroadcastMessage =
   | PanelStateUpdatedMessage
   | LinkRoutingPolicyUpdatedMessage
-  | UrlCopiedMessage;
+  | UrlCopiedMessage
+  | FocusSearchMessage;
 
 export type Message =
   | RequestMessage
   | ContentRequestMessage
   | BroadcastMessage
   | MediaStateChangedMessage;
+
+/**
+ * Requests that leave a pending undo in place: reads, navigation between
+ * existing things, and tab-level actions that don't rewrite fantab's own data.
+ * Any other request is a fresh edit, and undoing past it would silently discard
+ * that edit — so it clears the pending undo instead. Shared so the panel can
+ * drop its "Undo" prompt at the same moment the background drops the snapshot.
+ */
+export const UNDO_PRESERVING_ACTIONS: ReadonlySet<RequestMessage['action']> =
+  new Set<RequestMessage['action']>([
+    'GET_PANEL_STATE',
+    'GET_SEARCH_INDEX',
+    'ACTIVATE_TAB',
+    'FOCUS_TAB',
+    'CREATE_TAB',
+    'CLOSE_TAB',
+    'CLOSE_TABS',
+    'PRESERVE_CLOSE_FOCUS',
+    'SET_TAB_MUTED',
+    'SELECT_MEDIA_SOURCE',
+    'RELOAD_TABS',
+    'DISCARD_TABS',
+    'GO_HOME',
+    'SWITCH_SPACE',
+    'SWITCH_SPACE_BY_INDEX',
+    'EXPORT_SPACE_DATA',
+  ]);

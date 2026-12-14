@@ -38,6 +38,37 @@ describe('drag payload round trip', () => {
     ]);
   });
 
+  it('carries the live tab id so a sibling fantab can move the tab itself', () => {
+    const dt = makeDt();
+    setTabDragData(dt, [
+      { url: 'https://a.example/', tabId: 42 },
+      { url: 'https://pin.example/', title: 'A pin' },
+    ]);
+
+    expect(readTabDragData(dt)).toEqual([
+      { url: 'https://a.example/', title: undefined, tabId: 42 },
+      { url: 'https://pin.example/', title: 'A pin', tabId: undefined },
+    ]);
+    // The id is fantab's business only; link consumers just get urls.
+    expect(dt.getData('text/uri-list')).not.toContain('42');
+  });
+
+  it('ignores a tab id that is not an integer', () => {
+    const dt = makeDt();
+    dt.setData(
+      FANTAB_TABS_MIME,
+      JSON.stringify([
+        { url: 'https://a.example/', tabId: '42' },
+        { url: 'https://b.example/', tabId: 1.5 },
+      ]),
+    );
+
+    expect(readTabDragData(dt).map((item) => item.tabId)).toEqual([
+      undefined,
+      undefined,
+    ]);
+  });
+
   it('drops non-http urls from the exported payload but keeps the drag valid', () => {
     const dt = makeDt();
     setTabDragData(dt, [{ url: 'chrome://newtab/', title: 'New Tab' }]);

@@ -1,12 +1,14 @@
-import type {
-  ContentRequestMessage,
-  ExportSpaceDataResponse,
-  LinkRoutingPolicy,
-  MediaStateChangedMessage,
-  Message,
-  OpenExternalLinkFromHomePinResponse,
-  RequestMediaReportMessage,
-  RequestMessage,
+import {
+  PENDING_SEARCH_FOCUS_KEY,
+  UNDO_PRESERVING_ACTIONS,
+  type ContentRequestMessage,
+  type ExportSpaceDataResponse,
+  type LinkRoutingPolicy,
+  type MediaStateChangedMessage,
+  type Message,
+  type OpenExternalLinkFromHomePinResponse,
+  type RequestMediaReportMessage,
+  type RequestMessage,
 } from './messaging';
 import {
   buildPortableSpaceData,
@@ -30,12 +32,35 @@ import {
   pickActiveMediaTabId,
   type SerializedMediaRegistry,
 } from './mediaRegistry';
+import {
+  loadRecentlyClosed,
+  pushClosedTab,
+  removeClosedTab,
+  saveRecentlyClosed,
+  type ClosedTab,
+} from './recentlyClosed';
+import { buildSearchIndex } from './searchIndex';
+import {
+  buildTabSnapshot,
+  createEmptySnapshot,
+  dropRestoredClosedTabs,
+  EMPTY_RESTORE_PROGRESS,
+  isTabSnapshot,
+  restorableSnapshot,
+  restoreTabsFromSnapshot,
+  retireClosedWindows,
+  TAB_SNAPSHOT_KEY,
+  toPersistedSnapshot,
+  type RestoreProgress,
+  type TabSnapshot,
+} from './tabSnapshot';
 import type {
   ActiveMedia,
   HomePin,
   PanelGroup,
   PanelState,
   PanelTab,
+  SearchEntry,
   Space,
   StoredStateV8,
   TabMediaState,
@@ -62,6 +87,7 @@ import {
   moveGroupToSpace,
   moveHomePinRelativeTo,
   moveHomePinToSpace,
+  moveSpaceRelativeTo,
   planUnpinnedReorder,
   reattachHomePinsToRestoredTabs,
   reconcileStateForTabs,
@@ -112,18 +138,35 @@ import {
 
 const COPY_CURRENT_URL_COMMAND = 'copy-current-url';
 const SWITCH_SPACE_COMMAND_PREFIX = 'switch-space-';
+const SEARCH_TABS_COMMAND = 'search-tabs';
+const NEXT_SPACE_COMMAND = 'next-space';
+const PREVIOUS_SPACE_COMMAND = 'previous-space';
+const TOGGLE_PIN_COMMAND = 'toggle-pin-current-tab';
+const GO_HOME_COMMAND = 'go-home-current-tab';
+const MOVE_TAB_TO_NEXT_SPACE_COMMAND = 'move-tab-to-next-space';
+const MOVE_TAB_TO_PREVIOUS_SPACE_COMMAND = 'move-tab-to-previous-space';
 const OFFSCREEN_DOCUMENT_PATH = 'offscreen.html';
 const BLANK_PAGE_PATH = 'blank.html';
 const REQUEST_ACTIONS = new Set<RequestMessage['action']>([
   'GET_PANEL_STATE',
   'CREATE_TAB',
   'OPEN_URLS',
+  'MOVE_TABS_TO_WINDOW',
+  'FOCUS_TAB',
+  'GET_SEARCH_INDEX',
+  'RELOAD_TABS',
+  'DUPLICATE_TABS',
+  'DISCARD_TABS',
+  'REOPEN_CLOSED_TAB',
+  'CLEAR_RECENTLY_CLOSED',
+  'UNDO',
   'ACTIVATE_TAB',
   'CLOSE_TAB',
   'CLOSE_TABS',
   'PRESERVE_CLOSE_FOCUS',
   'REORDER_SECTION',
   'SET_TAB_MUTED',
+  'SELECT_MEDIA_SOURCE',
   'CREATE_HOME_PIN',
   'CREATE_HOME_PINS',
   'REMOVE_HOME_PIN',
@@ -144,6 +187,7 @@ const REQUEST_ACTIONS = new Set<RequestMessage['action']>([
   'RENAME_SPACE',
   'UPDATE_SPACE',
   'DELETE_SPACE',
+  'REORDER_SPACES',
   'CREATE_GROUP',
   'UPDATE_GROUP',
   'MOVE_TO_GROUP',
@@ -183,7 +227,7 @@ let creatingOffscreenDocument: Promise<void> | null = null;
 // audio (`audible`) but nothing about video or fine-grained playback, so we
 // track it from content-script media events. This drives both the per-row
 // picture-in-picture button and the side panel's player bar (which follows the
-// most recently played tab).
+// most recently played tab, unless the user picked one).
 //
 // A steadily-playing tab fires no further media events, so once the MV3 service
 // worker is torn down after idle the rebuilt worker would have an empty registry
@@ -226,13 +270,35 @@ async function applyMediaUpdate(
   void broadcastPanelState();
 }
 
-/** Drop a tab's media record. Resolves to whether there was one. */
+/**
+ * Drop the media record of a tab that is still open (its page changed).
+ * Resolves to whether there was one.
+ */
 async function evictMediaTab(tabId: number): Promise<boolean> {
   await mediaRegistryHydrated;
   if (!mediaRegistry.remove(tabId)) return false;
   persistMediaRegistry();
   broadcastSoon();
   return true;
+}
+
+/** Drop everything the registry holds for a closed tab. */
+async function forgetMediaTab(tabId: number): Promise<void> {
+  await mediaRegistryHydrated;
+  if (!mediaRegistry.forget(tabId)) return;
+  persistMediaRegistry();
+  broadcastSoon();
+}
+
+/** Carry the registry over to the id Chrome replaced a tab with. */
+async function replaceMediaTab(
+  removedTabId: number,
+  addedTabId: number,
+): Promise<void> {
+  await mediaRegistryHydrated;
+  if (!mediaRegistry.replaceTab(removedTabId, addedTabId)) return;
+  persistMediaRegistry();
+  broadcastSoon();
 }
 
 interface CopyToClipboardResponse {
@@ -264,22 +330,56 @@ async function getCurrentWindowId(): Promise<number | null> {
   return typeof firstTab?.windowId === 'number' ? firstTab.windowId : null;
 }
 
+// Reconciling reads the state, adjusts it to the live tabs and writes it back.
+// It runs on every panel refresh, so it routinely overlaps a handler that has
+// just created a tab and is about to bind it (space, title, folder). Without
+// the lock, a reconcile that read just before that bind could write just after
+// it and erase it. Both go through this queue, which makes each read-and-write
+// atomic with respect to the other. Callbacks must not re-enter the queue.
+let stateWriteQueue: Promise<void> = Promise.resolve();
+
+function withStateLock<T>(task: () => Promise<T>): Promise<T> {
+  const result = stateWriteQueue.then(task, task);
+  stateWriteQueue = result.then(
+    () => undefined,
+    () => undefined,
+  );
+  return result;
+}
+
+// Apply a synchronous change to the freshest stored state. For binding tabs a
+// handler has just created; `change` returns the same reference to skip the
+// write.
+function updateStoredState(
+  change: (state: StoredStateV8) => StoredStateV8,
+): Promise<StoredStateV8> {
+  return withStateLock(async () => {
+    const state = await loadState();
+    const next = change(state);
+    if (next !== state) await saveState(next);
+    return next;
+  });
+}
+
 async function loadReconciledState(
   liveTabs: chrome.tabs.Tab[],
 ): Promise<StoredStateV8> {
-  const state = await loadState();
   const reattachUntil = await getReattachDeadline();
-  const reconciled = reconcileStateForTabs(
-    state,
-    liveTabs,
-    reattachUntil !== null && Date.now() <= reattachUntil,
-  );
 
-  if (!statesEqual(state, reconciled)) {
-    await saveState(reconciled);
-  }
+  return withStateLock(async () => {
+    const state = await loadState();
+    const reconciled = reconcileStateForTabs(
+      state,
+      liveTabs,
+      reattachUntil !== null && Date.now() <= reattachUntil,
+    );
 
-  return reconciled;
+    if (!statesEqual(state, reconciled)) {
+      await saveState(reconciled);
+    }
+
+    return reconciled;
+  });
 }
 
 async function resolveWindowId(
@@ -300,9 +400,10 @@ function isPlaceholderTab(tab: chrome.tabs.Tab): boolean {
 async function getPanelState(
   requestedWindowId?: number | null,
 ): Promise<PanelState> {
-  const [windowId, allTabs] = await Promise.all([
+  const [windowId, allTabs, recentlyClosed] = await Promise.all([
     resolveWindowId(requestedWindowId),
     chrome.tabs.query({}),
+    loadRecentlyClosed(),
     mediaRegistryHydrated,
   ]);
   const state = await loadReconciledState(allTabs);
@@ -311,62 +412,83 @@ async function getPanelState(
     tabs: allTabs,
     state,
     windowId,
+    recentlyClosed,
     blankUrl: placeholderUrl(),
     videoTabIds: mediaRegistry.videoTabIds(),
     mediaPlaybackByTabId: mediaRegistry.playbackByTabId(),
-    activeMedia: resolveActiveMedia(allTabs, state, windowId),
+    ...resolvePanelMedia(allTabs, state, windowId),
   });
 }
 
-// Resolve which tab the player bar controls for this window, attaching the tab's
-// favicon and a display label (MediaSession title, else alias, else tab title).
-// Skips (and prunes) records whose tab no longer exists, which can happen if a
-// tab closed while the worker was asleep so onRemoved never ran.
+// Resolve the window's media for the player bar: every tab with media (its
+// source picker) and the one it controls, each with the tab's favicon and a
+// display label (MediaSession title, else alias, else tab title). Prunes records
+// whose tab no longer exists, which can happen if a tab closed while the worker
+// was asleep so onRemoved never ran.
 //
-// The resolved tab is remembered so the selection stays put across refreshes
-// (see pickActiveMediaTabId); the foreground tab is passed in as the hand-off
-// signal.
-function resolveActiveMedia(
+// The controlled tab is the one the user picked, when it has media; otherwise
+// the bar follows playback, and the tab it settles on is remembered so it stays
+// put across refreshes (see pickActiveMediaTabId; the foreground tab is passed
+// in as the hand-off signal).
+function resolvePanelMedia(
   tabs: chrome.tabs.Tab[],
   state: StoredStateV8,
   windowId: number | null,
-): ActiveMedia | null {
+): Pick<PanelState, 'activeMedia' | 'mediaSources' | 'mediaSourcePinned'> {
+  const tabsById = new Map(tabs.map((tab) => [tab.id, tab]));
   let dirty = false;
+
+  const mediaSources: ActiveMedia[] = [];
+  for (const tabId of mediaRegistry.sourceTabIds(windowId)) {
+    const record = mediaRegistry.get(tabId);
+    const tab = tabsById.get(tabId);
+    if (!record || !tab) {
+      dirty = mediaRegistry.forget(tabId) || dirty;
+      continue;
+    }
+
+    const alias = state.tabAliases[String(tabId)] ?? '';
+    mediaSources.push(
+      buildActiveMedia(
+        tabId,
+        record.state,
+        tab.favIconUrl ?? '',
+        alias || tab.title || 'Playing media',
+      ),
+    );
+  }
 
   const activeTab = tabs.find(
     (candidate) =>
       candidate.active && (windowId === null || candidate.windowId === windowId),
   );
+  const pinnedTabId = mediaRegistry.getPin(windowId);
+  const tabId = pickActiveMediaTabId(mediaRegistry.getRecords(), windowId, {
+    pinnedTabId,
+    currentTabId: mediaRegistry.getSelection(windowId),
+    activeTabId: activeTab?.id ?? null,
+  });
 
-  while (true) {
-    const tabId = pickActiveMediaTabId(mediaRegistry.getRecords(), windowId, {
-      currentTabId: mediaRegistry.getSelection(windowId),
-      activeTabId: activeTab?.id ?? null,
-    });
-    if (tabId === null) break;
-
-    const record = mediaRegistry.get(tabId);
-    const tab = tabs.find((candidate) => candidate.id === tabId);
-    if (record && tab) {
-      dirty = mediaRegistry.select(windowId, tabId) || dirty;
-      if (dirty) persistMediaRegistry();
-      const alias = state.tabAliases[String(tabId)] ?? '';
-      const fallbackTitle = alias || tab.title || 'Playing media';
-      return buildActiveMedia(
-        tabId,
-        record.state,
-        tab.favIconUrl ?? '',
-        fallbackTitle,
-      );
-    }
-
-    mediaRegistry.remove(tabId);
-    dirty = true;
-  }
-
-  dirty = mediaRegistry.select(windowId, null) || dirty;
+  dirty = mediaRegistry.select(windowId, tabId) || dirty;
   if (dirty) persistMediaRegistry();
-  return null;
+
+  return {
+    activeMedia: mediaSources.find((source) => source.tabId === tabId) ?? null,
+    mediaSources,
+    mediaSourcePinned: tabId !== null && tabId === pinnedTabId,
+  };
+}
+
+async function handleSelectMediaSource(
+  tabId: number | null,
+  requestedWindowId?: number | null,
+): Promise<PanelState> {
+  const [windowId] = await Promise.all([
+    resolveWindowId(requestedWindowId),
+    mediaRegistryHydrated,
+  ]);
+  if (mediaRegistry.pin(windowId, tabId)) persistMediaRegistry();
+  return getPanelState(windowId);
 }
 
 function requestMediaReport(tabId: number): void {
@@ -397,6 +519,10 @@ function handleMediaStateChanged(
 }
 
 async function broadcastPanelState(): Promise<void> {
+  // Every tab event and state change funnels through here, which makes it the
+  // one place that knows the loose-tab snapshot may be out of date.
+  scheduleTabSnapshot();
+
   try {
     await chrome.runtime.sendMessage({
       action: 'PANEL_STATE_UPDATED',
@@ -815,17 +941,39 @@ async function handleCreateTab(
   return getPanelState(resolvedWindowId);
 }
 
-// Open dropped urls as live tabs in the target window's active space. Used when
-// a tab is dragged in from another fantab instance (custom payload carries an
-// optional title) or a link is dropped from a page (url only).
+// Bring dropped items into the target window's active space. A row dragged over
+// from another window's fantab names its live tab, which is moved as-is (page
+// state, history and custom title intact). Anything else — a link dropped from
+// a page, a pin, a tab from another profile — opens its url as a new tab.
 async function handleOpenUrls(
   payload: Extract<RequestMessage, { action: 'OPEN_URLS' }>['payload'],
 ): Promise<PanelState> {
   const resolvedWindowId = await resolveWindowId(payload.windowId);
+
+  // The tab id arrives in a drag payload, which a page could forge, so only
+  // honor it when it names a tab that really is showing that url.
+  const movedTabIds = new Set<number>();
+  if (typeof resolvedWindowId === 'number') {
+    const requested: number[] = [];
+    for (const item of payload.items) {
+      if (typeof item.tabId !== 'number') continue;
+      try {
+        const tab = await chrome.tabs.get(item.tabId);
+        if (tabUrl(tab) === item.url) requested.push(item.tabId);
+      } catch {
+        // Not a tab in this profile; open its url instead.
+      }
+    }
+    for (const tabId of await moveTabsToWindow(requested, resolvedWindowId)) {
+      movedTabIds.add(tabId);
+    }
+  }
+
   let state = await loadReconciledState(await chrome.tabs.query({}));
   const activeSpaceId = getActiveSpace(state, resolvedWindowId).id;
 
   for (const item of payload.items) {
+    if (typeof item.tabId === 'number' && movedTabIds.has(item.tabId)) continue;
     if (!isHttpUrl(item.url)) continue;
     const tab = await createTabInWindow(resolvedWindowId, item.url);
     if (typeof tab.id !== 'number') continue;
@@ -836,6 +984,455 @@ async function handleOpenUrls(
 
   await saveState(state);
   return getPanelState(resolvedWindowId);
+}
+
+/**
+ * Move live tabs into another window, or a new one, and give it focus. The tabs
+ * join the target window's active space; a new window opens on the space the
+ * first tab came from, so the tabs (and any folder they share) stay together.
+ *
+ * Skipped: home-pin tabs (a pin is available in every window already), tabs
+ * already in the target, and tabs whose incognito mode doesn't match it, which
+ * Chrome refuses to move. Resolves to the ids that actually moved.
+ */
+async function moveTabsToWindow(
+  requestedTabIds: number[],
+  target: number | 'new',
+): Promise<number[]> {
+  if (requestedTabIds.length === 0) return [];
+
+  const allTabs = await chrome.tabs.query({});
+  let state = await loadReconciledState(allTabs);
+  const pinTabIds = new Set(
+    state.spaces.flatMap((space) => space.homePins.flatMap(getHomePinTabIds)),
+  );
+
+  let targetIncognito: boolean | null = null;
+  if (target !== 'new') {
+    try {
+      const targetWindow = await chrome.windows.get(target);
+      if (targetWindow.type !== 'normal') return [];
+      targetIncognito = targetWindow.incognito;
+    } catch {
+      return [];
+    }
+  }
+
+  const requested = new Set(requestedTabIds);
+  const candidates = allTabs
+    .filter(
+      (tab): tab is chrome.tabs.Tab & { id: number; windowId: number } =>
+        typeof tab.id === 'number' &&
+        typeof tab.windowId === 'number' &&
+        requested.has(tab.id) &&
+        !pinTabIds.has(tab.id) &&
+        !isPlaceholderTab(tab) &&
+        tab.windowId !== target,
+    )
+    .sort((a, b) => a.windowId - b.windowId || a.index - b.index);
+  if (candidates.length === 0) return [];
+
+  const incognito = targetIncognito ?? candidates[0].incognito;
+  const moving = candidates.filter((tab) => tab.incognito === incognito);
+  if (moving.length === 0) return [];
+  const movingIds = moving.map((tab) => tab.id);
+
+  // Keep each source window inside its space once its tabs leave — unless every
+  // tab is leaving, in which case Chrome closes the window and parking it on a
+  // placeholder would only hold it open.
+  for (const sourceWindowId of new Set(moving.map((tab) => tab.windowId))) {
+    const leaving = new Set(
+      moving
+        .filter((tab) => tab.windowId === sourceWindowId)
+        .map((tab) => tab.id),
+    );
+    const staying = allTabs.some(
+      (tab) =>
+        tab.windowId === sourceWindowId &&
+        typeof tab.id === 'number' &&
+        !leaving.has(tab.id) &&
+        !isPlaceholderTab(tab),
+    );
+    if (staying) await preserveSpaceFocusBeforeClosing(leaving, sourceWindowId);
+  }
+
+  let targetWindowId: number;
+  let spaceId: string;
+  try {
+    if (target === 'new') {
+      const [first, ...rest] = movingIds;
+      spaceId =
+        spaceIdForTab(state, first) ??
+        getActiveSpace(state, moving[0].windowId).id;
+      const created = await chrome.windows.create({
+        tabId: first,
+        focused: true,
+        incognito,
+      });
+      if (typeof created?.id !== 'number') return [];
+      targetWindowId = created.id;
+      if (rest.length > 0) {
+        await chrome.tabs.move(rest, { windowId: targetWindowId, index: -1 });
+      }
+    } else {
+      targetWindowId = target;
+      spaceId = getActiveSpace(state, target).id;
+      await chrome.tabs.move(movingIds, { windowId: target, index: -1 });
+    }
+  } catch {
+    return [];
+  }
+
+  // Reload: the moves above fired tab events that may have saved in between.
+  state = await loadState();
+  if (target === 'new') state = switchSpace(state, spaceId, targetWindowId);
+  for (const tabId of movingIds) {
+    state = assignTabToSpace(state, tabId, spaceId);
+  }
+  await saveState(state);
+
+  try {
+    await chrome.tabs.update(movingIds[0], { active: true });
+    await chrome.windows.update(targetWindowId, { focused: true });
+  } catch {
+    // The tab or window went away mid-move; the state above is still right.
+  }
+
+  await broadcastPanelState();
+  return movingIds;
+}
+
+async function handleMoveTabsToWindow(
+  payload: Extract<RequestMessage, { action: 'MOVE_TABS_TO_WINDOW' }>['payload'],
+): Promise<PanelState> {
+  await moveTabsToWindow(payload.tabIds, payload.target);
+  return getPanelState(payload.windowId);
+}
+
+// Activate a tab wherever it lives. The window's space is switched explicitly
+// first (rather than left to onActivated) so the panel there never shows the
+// old space with a tab from the new one in front.
+async function handleFocusTab(
+  tabId: number,
+  windowId?: number | null,
+): Promise<PanelState> {
+  const allTabs = await chrome.tabs.query({});
+  const tab = allTabs.find((candidate) => candidate.id === tabId);
+  if (!tab || typeof tab.windowId !== 'number') return getPanelState(windowId);
+
+  let state = await loadReconciledState(allTabs);
+  const spaceId = spaceIdForTab(state, tabId);
+  const outgoingSpace = getActiveSpace(state, tab.windowId);
+
+  if (spaceId && spaceId !== outgoingSpace.id) {
+    const outgoingActiveTab = allTabs.find(
+      (candidate) => candidate.active && candidate.windowId === tab.windowId,
+    );
+    state = rememberActiveTabIfInSpace(state, outgoingActiveTab, outgoingSpace);
+    state = switchSpace(state, spaceId, tab.windowId);
+    await saveState(state);
+  }
+
+  await chrome.tabs.update(tabId, { active: true });
+  await chrome.windows.update(tab.windowId, { focused: true });
+
+  await broadcastPanelState();
+  void broadcastLinkRoutingPolicies();
+
+  return getPanelState(windowId);
+}
+
+async function handleGetSearchIndex(
+  windowId?: number | null,
+): Promise<SearchEntry[]> {
+  const [resolvedWindowId, allTabs] = await Promise.all([
+    resolveWindowId(windowId),
+    chrome.tabs.query({}),
+  ]);
+  const state = await loadReconciledState(allTabs);
+
+  return buildSearchIndex({
+    state,
+    tabs: allTabs,
+    windowId: resolvedWindowId,
+    blankUrl: placeholderUrl(),
+  });
+}
+
+async function handleReloadTabs(
+  tabIds: number[],
+  windowId?: number | null,
+): Promise<PanelState> {
+  await Promise.all(
+    tabIds.map((tabId) =>
+      chrome.tabs.reload(tabId).catch(() => {
+        // Tab closed between selection and action.
+      }),
+    ),
+  );
+  return getPanelState(windowId);
+}
+
+// A copy keeps its original's space, custom title and (unpinned) folder. A
+// home pin's copy is a plain tab in the pin's space.
+async function handleDuplicateTabs(
+  tabIds: number[],
+  windowId?: number | null,
+): Promise<PanelState> {
+  await loadReconciledState(await chrome.tabs.query({}));
+
+  for (const tabId of tabIds) {
+    let copy: chrome.tabs.Tab | undefined;
+    try {
+      copy = await chrome.tabs.duplicate(tabId);
+    } catch {
+      continue; // Tab closed between selection and action.
+    }
+    const copyId = copy?.id;
+    if (typeof copyId !== 'number') continue;
+
+    await updateStoredState((current) => {
+      let state = current;
+      const spaceId = spaceIdForTab(state, tabId);
+      if (spaceId) state = assignTabToSpace(state, copyId, spaceId);
+
+      const alias = state.tabAliases[String(tabId)];
+      if (alias) state = renameTabAlias(state, copyId, alias);
+
+      const groupId = state.tabGroupMembership?.[String(tabId)];
+      if (groupId) state = setTabGroup(state, copyId, groupId);
+      return state;
+    });
+  }
+
+  await broadcastPanelState();
+  return getPanelState(windowId);
+}
+
+// Unload tabs from memory. Chrome won't discard a window's active tab, and may
+// hand a discarded tab a new id (migrated by onReplaced).
+async function handleDiscardTabs(
+  tabIds: number[],
+  windowId?: number | null,
+): Promise<PanelState> {
+  const tabsById = new Map(
+    (await chrome.tabs.query({})).map((tab) => [tab.id, tab]),
+  );
+
+  for (const tabId of tabIds) {
+    const tab = tabsById.get(tabId);
+    if (!tab || tab.active || tab.discarded) continue;
+    try {
+      await chrome.tabs.discard(tabId);
+    } catch {
+      // Some tabs (playing media, mid-download) refuse to be discarded.
+    }
+  }
+
+  await broadcastPanelState();
+  return getPanelState(windowId);
+}
+
+// --- Recently closed tabs ----------------------------------------------------
+
+// Closing several tabs at once fires onRemoved for each; chain the list's
+// read-modify-write so they don't overwrite one another.
+let recentlyClosedQueue: Promise<void> = Promise.resolve();
+
+function updateRecentlyClosed(
+  update: (list: ClosedTab[]) => ClosedTab[],
+): Promise<void> {
+  recentlyClosedQueue = recentlyClosedQueue
+    .then(async () => {
+      const list = await loadRecentlyClosed();
+      const next = update(list);
+      if (next !== list) await saveRecentlyClosed(next);
+    })
+    .catch(() => {
+      // Best-effort: a missed write only costs one entry in the list.
+    });
+  return recentlyClosedQueue;
+}
+
+// onRemoved only reports an id, so what the tab was comes from the last
+// snapshot. Only loose web tabs are recorded: a home pin's tab reopens from the
+// pin, and internal pages (new tab, settings) are noise.
+async function recordClosedTab(tabId: number): Promise<void> {
+  const snapshot = await getLiveSnapshot();
+  const entry = snapshot?.tabs.find((candidate) => candidate.tabId === tabId);
+  if (!entry || !isHttpUrl(entry.url)) return;
+
+  await updateRecentlyClosed((list) =>
+    pushClosedTab(list, {
+      id: generateId(),
+      url: entry.url,
+      title: entry.title ?? '',
+      alias: entry.alias,
+      spaceId: entry.spaceId,
+      groupId: entry.groupId,
+      windowId: entry.windowId,
+      index: entry.index,
+      closedAt: Date.now(),
+    }),
+  );
+}
+
+async function handleReopenClosedTab(
+  id: string | undefined,
+  windowId?: number | null,
+): Promise<PanelState> {
+  const resolvedWindowId = await resolveWindowId(windowId);
+  const allTabs = await chrome.tabs.query({});
+  const state = await loadReconciledState(allTabs);
+  const activeSpaceId = getActiveSpace(state, resolvedWindowId).id;
+
+  await recentlyClosedQueue;
+  const list = await loadRecentlyClosed();
+  const entry = id
+    ? list.find((candidate) => candidate.id === id)
+    : list
+        .filter((candidate) => candidate.spaceId === activeSpaceId)
+        .sort((a, b) => b.closedAt - a.closedAt)[0];
+  if (!entry) return getPanelState(resolvedWindowId);
+
+  const space =
+    state.spaces.find((candidate) => candidate.id === entry.spaceId) ??
+    getActiveSpace(state, resolvedWindowId);
+
+  // Back into its old slot when this is the window it was closed in.
+  const windowTabCount = allTabs.filter(
+    (tab) => tab.windowId === resolvedWindowId,
+  ).length;
+  const index =
+    entry.windowId === resolvedWindowId &&
+    entry.index >= 0 &&
+    entry.index <= windowTabCount
+      ? entry.index
+      : undefined;
+
+  const tab = await chrome.tabs.create({
+    active: true,
+    url: entry.url,
+    ...(typeof resolvedWindowId === 'number'
+      ? { windowId: resolvedWindowId }
+      : {}),
+    ...(index === undefined ? {} : { index }),
+  });
+
+  const tabId = tab.id;
+  if (typeof tabId === 'number') {
+    await updateStoredState((current) => {
+      // The space or folder may have been deleted since the tab was closed.
+      const target =
+        current.spaces.find((candidate) => candidate.id === space.id) ??
+        getActiveSpace(current, resolvedWindowId);
+      let next = assignTabToSpace(current, tabId, target.id);
+      if (entry.alias) next = renameTabAlias(next, tabId, entry.alias);
+      const folderStillThere = (target.groups ?? []).some(
+        (group) => group.id === entry.groupId && !group.pinned,
+      );
+      if (entry.groupId && folderStillThere) {
+        next = setTabGroup(next, tabId, entry.groupId);
+      }
+      return next;
+    });
+  }
+
+  await updateRecentlyClosed((current) => removeClosedTab(current, entry.id));
+  await broadcastPanelState();
+  return getPanelState(resolvedWindowId);
+}
+
+async function handleClearRecentlyClosed(
+  windowId?: number | null,
+): Promise<PanelState> {
+  const resolvedWindowId = await resolveWindowId(windowId);
+  const state = await loadState();
+  const activeSpaceId = getActiveSpace(state, resolvedWindowId).id;
+
+  await updateRecentlyClosed((list) =>
+    list.filter((entry) => entry.spaceId !== activeSpaceId),
+  );
+  await broadcastPanelState();
+  return getPanelState(resolvedWindowId);
+}
+
+// --- Undo for destructive edits ---------------------------------------------
+//
+// Removing pins, deleting a space and deleting a pinned folder throw data away
+// in one click. Each stashes the state it started from; UNDO puts that state
+// back. The stash lives in session storage so a worker restart inside the undo
+// window doesn't lose it, and any later edit clears it (see
+// UNDO_PRESERVING_ACTIONS) so an undo can never discard newer work.
+const UNDO_SESSION_KEY = 'pendingUndo';
+const UNDO_TTL_MS = 30000;
+
+interface PendingUndo {
+  state: StoredStateV8;
+  expiresAt: number;
+}
+
+async function stashUndo(state: StoredStateV8): Promise<void> {
+  const pending: PendingUndo = { state, expiresAt: Date.now() + UNDO_TTL_MS };
+  await chrome.storage.session.set({ [UNDO_SESSION_KEY]: pending });
+}
+
+async function clearUndo(): Promise<void> {
+  await chrome.storage.session.remove(UNDO_SESSION_KEY);
+}
+
+async function handleUndo(windowId?: number | null): Promise<PanelState> {
+  const resolvedWindowId = await resolveWindowId(windowId);
+  const stored = await chrome.storage.session.get(UNDO_SESSION_KEY);
+  const pending = stored[UNDO_SESSION_KEY] as PendingUndo | undefined;
+  await clearUndo();
+
+  if (!pending || Date.now() > pending.expiresAt) {
+    return getPanelState(resolvedWindowId);
+  }
+
+  // Tabs may have opened or closed since the stash; reconcile against what's
+  // live so restored bindings never point at a tab that is gone.
+  const restored = reconcileStateForTabs(
+    pending.state,
+    await chrome.tabs.query({}),
+  );
+  await saveState(restored);
+
+  const panelState = await focusVisibleTabInSpace(
+    getActiveSpace(restored, resolvedWindowId).id,
+    resolvedWindowId,
+  );
+
+  await broadcastPanelState();
+  void broadcastLinkRoutingPolicies();
+
+  return panelState;
+}
+
+async function handleDeleteSpace(
+  spaceId: string,
+  windowId?: number | null,
+): Promise<PanelState> {
+  const resolvedWindowId = await resolveWindowId(windowId);
+  const state = await loadState();
+  const next = deleteSpace(state, spaceId);
+  if (next === state) return getPanelState(resolvedWindowId);
+
+  await stashUndo(state);
+  await saveState(next);
+
+  // Deleting the space this window was showing drops it into the fallback
+  // space; make sure something from there is in front.
+  const panelState = await focusVisibleTabInSpace(
+    getActiveSpace(next, resolvedWindowId).id,
+    resolvedWindowId,
+  );
+
+  await broadcastPanelState();
+  void broadcastLinkRoutingPolicies();
+
+  return panelState;
 }
 
 function withTabSpaceAssignment(
@@ -914,13 +1511,15 @@ async function handleRemoveHomePins(
   homePinIds: string[],
   windowId?: number | null,
 ): Promise<PanelState> {
-  let state = await loadState();
-  const activeSpaceId = getActiveSpace(state, windowId).id;
+  const before = await loadState();
+  const activeSpaceId = getActiveSpace(before, windowId).id;
 
+  let state = before;
   for (const homePinId of homePinIds) {
     state = removeHomePin(state, homePinId, activeSpaceId);
   }
 
+  if (!statesEqual(before, state)) await stashUndo(before);
   return saveAndBroadcast(state, windowId);
 }
 
@@ -1704,22 +2303,30 @@ async function handleCloseGroup(
 
 // Delete a pinned group along with its home pins (open tabs stay open as loose
 // tabs); an unpinned group is simply dissolved, leaving its tabs loose.
+// Remove a folder. An unpinned folder's tabs, and a pinned folder's pins when
+// `keepMembers` is set, stay behind as loose rows. Otherwise a pinned folder's
+// pins go with it, which is undoable.
 async function handleDeleteGroup(
   groupId: string,
   windowId?: number | null,
+  keepMembers = false,
 ): Promise<PanelState> {
-  let state = await loadState();
-  const entry = findGroupById(state, groupId);
+  const before = await loadState();
+  const entry = findGroupById(before, groupId);
   if (!entry) return getPanelState(windowId);
 
-  if (entry.pinned) {
-    const space = getActiveSpace(state, windowId);
-    const memberPinIds = space.homePins
+  let state = before;
+  if (entry.pinned && !keepMembers) {
+    const space = state.spaces.find((candidate) =>
+      (candidate.groups ?? []).some((group) => group.id === groupId),
+    );
+    const memberPinIds = (space?.homePins ?? [])
       .filter((pin) => pin.groupId === groupId)
       .map((pin) => pin.id);
     for (const homePinId of memberPinIds) {
-      state = removeHomePin(state, homePinId, space.id);
+      state = removeHomePin(state, homePinId, space?.id);
     }
+    if (memberPinIds.length > 0) await stashUndo(before);
   }
 
   return saveAndBroadcast(removeGroup(state, groupId), windowId);
@@ -1978,10 +2585,43 @@ async function handleOpenExternalLinkFromHomePin(
 async function handleMessage(
   message: RequestMessage,
   sender?: chrome.runtime.MessageSender,
-): Promise<PanelState | ExportSpaceDataResponse> {
+): Promise<PanelState | ExportSpaceDataResponse | SearchEntry[]> {
+  // Any fresh edit invalidates a pending undo; the destructive handlers below
+  // stash a new one after this point.
+  if (!UNDO_PRESERVING_ACTIONS.has(message.action) && message.action !== 'UNDO') {
+    await clearUndo();
+  }
+
   switch (message.action) {
     case 'GET_PANEL_STATE':
       return getPanelState(message.payload.windowId);
+    case 'MOVE_TABS_TO_WINDOW':
+      return handleMoveTabsToWindow(message.payload);
+    case 'FOCUS_TAB':
+      return handleFocusTab(message.payload.tabId, message.payload.windowId);
+    case 'GET_SEARCH_INDEX':
+      return handleGetSearchIndex(message.payload.windowId);
+    case 'RELOAD_TABS':
+      return handleReloadTabs(message.payload.tabIds, message.payload.windowId);
+    case 'DUPLICATE_TABS':
+      return handleDuplicateTabs(
+        message.payload.tabIds,
+        message.payload.windowId,
+      );
+    case 'DISCARD_TABS':
+      return handleDiscardTabs(
+        message.payload.tabIds,
+        message.payload.windowId,
+      );
+    case 'REOPEN_CLOSED_TAB':
+      return handleReopenClosedTab(
+        message.payload.id,
+        message.payload.windowId,
+      );
+    case 'CLEAR_RECENTLY_CLOSED':
+      return handleClearRecentlyClosed(message.payload.windowId);
+    case 'UNDO':
+      return handleUndo(message.payload.windowId);
     case 'CREATE_TAB':
       return handleCreateTab(message.payload.windowId);
     case 'OPEN_URLS':
@@ -2003,6 +2643,11 @@ async function handleMessage(
         muted: message.payload.muted,
       });
       return getPanelState(message.payload.windowId);
+    case 'SELECT_MEDIA_SOURCE':
+      return handleSelectMediaSource(
+        message.payload.tabId,
+        message.payload.windowId,
+      );
     case 'REORDER_SECTION':
       return handleReorderSection(message.payload);
     case 'CREATE_HOME_PIN':
@@ -2016,15 +2661,10 @@ async function handleMessage(
         message.payload.windowId,
       );
     case 'REMOVE_HOME_PIN':
-      {
-        const state = await loadState();
-        const activeSpaceId = getActiveSpace(state, message.payload.windowId).id;
-
-        return saveAndBroadcast(
-          removeHomePin(state, message.payload.homePinId, activeSpaceId),
-          message.payload.windowId,
-        );
-      }
+      return handleRemoveHomePins(
+        [message.payload.homePinId],
+        message.payload.windowId,
+      );
     case 'REMOVE_HOME_PINS':
       return handleRemoveHomePins(
         message.payload.homePinIds,
@@ -2087,8 +2727,18 @@ async function handleMessage(
         message.payload.windowId,
       );
     case 'DELETE_SPACE':
+      return handleDeleteSpace(
+        message.payload.spaceId,
+        message.payload.windowId,
+      );
+    case 'REORDER_SPACES':
       return saveAndBroadcast(
-        deleteSpace(await loadState(), message.payload.spaceId),
+        moveSpaceRelativeTo(
+          await loadState(),
+          message.payload.spaceId,
+          message.payload.targetSpaceId,
+          message.payload.position,
+        ),
         message.payload.windowId,
       );
     case 'CREATE_GROUP':
@@ -2131,6 +2781,7 @@ async function handleMessage(
       return handleDeleteGroup(
         message.payload.groupId,
         message.payload.windowId,
+        message.payload.keepMembers,
       );
   }
 }
@@ -2503,6 +3154,310 @@ async function runStartupReattach(): Promise<void> {
   }
 }
 
+// --- Loose-tab snapshot & restore ------------------------------------------
+//
+// See src/tabSnapshot.ts for what the snapshot is and why. This is the plumbing:
+//
+// - Capture: every tab event and state change schedules a throttled rebuild.
+//   The full copy (with titles) lives in memory and session storage, where it
+//   also tells onRemoved what a closed tab was; a title-less copy is written to
+//   local storage, the only one that outlives the browser.
+// - Restore: runs in short windows, during which captures are frozen so the
+//   record being restored from isn't overwritten by the half-restored present.
+//   A window opens when the worker finds no restore record in session storage
+//   (a new browser session, or the extension was reloaded) and when a browser
+//   window appears while closed windows are on record.
+const TAB_SNAPSHOT_SESSION_KEY = 'tabSnapshotLive';
+const LOOSE_RESTORE_SESSION_KEY = 'looseTabRestore';
+const SNAPSHOT_THROTTLE_MS = 750;
+/** How long a new browser session keeps matching restored tabs. */
+const SESSION_RESTORE_WINDOW_MS = 15000;
+/** How long a reappearing window keeps matching, mid-session. */
+const WINDOW_RESTORE_WINDOW_MS = 5000;
+/** A restore that has matched something ends once nothing new matches for this long. */
+const RESTORE_QUIET_MS = 1500;
+const RESTORE_POLL_MS = 500;
+
+interface LooseRestoreSession extends RestoreProgress {
+  until: number;
+  active: boolean;
+  /** A new browser session (restore everything) vs. a reappearing window. */
+  fresh: boolean;
+}
+
+let liveSnapshot: TabSnapshot | null = null;
+let persistedSnapshotJson: string | null = null;
+let snapshotTimer: ReturnType<typeof setTimeout> | undefined;
+let looseRestoreSettled = false;
+let looseRestoreTimer: ReturnType<typeof setTimeout> | undefined;
+
+function scheduleTabSnapshot(): void {
+  if (snapshotTimer !== undefined) return;
+  snapshotTimer = setTimeout(() => {
+    snapshotTimer = undefined;
+    void captureTabSnapshot();
+  }, SNAPSHOT_THROTTLE_MS);
+}
+
+/** The current-session snapshot: memory, else the session-storage mirror. */
+async function getLiveSnapshot(): Promise<TabSnapshot | null> {
+  if (liveSnapshot) return liveSnapshot;
+
+  try {
+    const stored = await chrome.storage.session.get(TAB_SNAPSHOT_SESSION_KEY);
+    const value = stored[TAB_SNAPSHOT_SESSION_KEY];
+    return isTabSnapshot(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+async function writeTabSnapshot(snapshot: TabSnapshot): Promise<void> {
+  liveSnapshot = snapshot;
+  await chrome.storage.session.set({ [TAB_SNAPSHOT_SESSION_KEY]: snapshot });
+
+  const persisted = toPersistedSnapshot(snapshot);
+  const json = JSON.stringify(persisted);
+  if (json === persistedSnapshotJson) return;
+
+  await chrome.storage.local.set({ [TAB_SNAPSHOT_KEY]: persisted });
+  persistedSnapshotJson = json;
+}
+
+async function captureTabSnapshot(): Promise<void> {
+  try {
+    if (!(await settleLooseTabRestore())) return;
+
+    const tabs = await chrome.tabs.query({});
+    const state = await loadReconciledState(tabs);
+    const previous = (await getLiveSnapshot()) ?? createEmptySnapshot();
+
+    // A restore window may have opened while the queries above were in flight;
+    // writing now would teach the snapshot the very tabs it is waiting for.
+    if (!looseRestoreSettled) return;
+
+    await writeTabSnapshot({
+      ...buildTabSnapshot({ state, tabs, blankUrl: placeholderUrl() }),
+      closedWindows: retireClosedWindows(previous, tabs).closedWindows,
+    });
+  } catch {
+    // Best-effort: the next tab event schedules another capture.
+  }
+}
+
+/**
+ * Run a restore pass if one is due. Resolves to whether restoring has settled,
+ * i.e. whether it is safe to capture a new snapshot. Shares the home-pin queue
+ * so a pass never interleaves with the pin re-binding that runs alongside it.
+ */
+function settleLooseTabRestore(): Promise<boolean> {
+  if (looseRestoreSettled) return Promise.resolve(true);
+  return serializeHomePinInstanceMutation(runLooseTabRestorePass).catch(
+    () => false,
+  );
+}
+
+function scheduleLooseRestorePoll(): void {
+  clearTimeout(looseRestoreTimer);
+  looseRestoreTimer = setTimeout(() => {
+    looseRestoreTimer = undefined;
+    void settleLooseTabRestore();
+  }, RESTORE_POLL_MS);
+}
+
+async function runLooseTabRestorePass(): Promise<boolean> {
+  if (looseRestoreSettled) return true;
+
+  const stored = await chrome.storage.session.get(LOOSE_RESTORE_SESSION_KEY);
+  const record = stored[LOOSE_RESTORE_SESSION_KEY] as
+    | LooseRestoreSession
+    | undefined;
+  if (record && !record.active) {
+    looseRestoreSettled = true;
+    return true;
+  }
+
+  // No record at all: session storage was cleared, so this is the first pass
+  // of a new browser session (or of a reloaded extension, where every entry
+  // turns out to be in place and the window closes straight away).
+  const session: LooseRestoreSession = record ?? {
+    ...EMPTY_RESTORE_PROGRESS,
+    until: Date.now() + SESSION_RESTORE_WINDOW_MS,
+    active: true,
+    fresh: true,
+  };
+
+  let source: TabSnapshot | null;
+  if (session.fresh) {
+    const persisted = await chrome.storage.local.get(TAB_SNAPSHOT_KEY);
+    const value = persisted[TAB_SNAPSHOT_KEY];
+    source = isTabSnapshot(value) ? value : null;
+  } else {
+    source = await getLiveSnapshot();
+  }
+  if (!source) return finishLooseTabRestore(session, null);
+
+  const view = restorableSnapshot(
+    source,
+    session.fresh ? 'all' : 'closed-windows',
+  );
+  if (view.tabs.length === 0) return finishLooseTabRestore(session, source);
+
+  const tabs = await chrome.tabs.query({});
+  const state = await loadState();
+  const result = restoreTabsFromSnapshot(state, view, tabs, session, {
+    blankUrl: placeholderUrl(),
+    // Mid-session, the snapshot's own tabs are live and keep their bindings;
+    // only tabs it has never seen can be a closed window coming back.
+    excludeTabIds: session.fresh
+      ? undefined
+      : new Set(source.tabs.map((tab) => tab.tabId)),
+  });
+
+  if (result.state !== state) {
+    await saveState(result.state);
+    void broadcastPanelState();
+  }
+
+  const now = Date.now();
+  const { healUntil } = result.progress;
+  const matchedAny = Object.keys(result.progress.mapped).length > 0;
+  const finished =
+    now > session.until ||
+    (now > healUntil &&
+      (result.pending === 0 ||
+        (matchedAny && now > healUntil + RESTORE_QUIET_MS)));
+
+  const next: LooseRestoreSession = { ...session, ...result.progress };
+  if (finished) return finishLooseTabRestore(next, source);
+
+  await chrome.storage.session.set({ [LOOSE_RESTORE_SESSION_KEY]: next });
+  scheduleLooseRestorePoll();
+  return false;
+}
+
+async function finishLooseTabRestore(
+  session: LooseRestoreSession,
+  source: TabSnapshot | null,
+): Promise<boolean> {
+  const settled: LooseRestoreSession = {
+    ...EMPTY_RESTORE_PROGRESS,
+    until: 0,
+    active: false,
+    fresh: false,
+  };
+  await chrome.storage.session.set({ [LOOSE_RESTORE_SESSION_KEY]: settled });
+  looseRestoreSettled = true;
+  clearTimeout(looseRestoreTimer);
+  looseRestoreTimer = undefined;
+
+  // What the next capture builds on. A new session starts clean: whatever the
+  // old snapshot held is either live again or was not restored. A reappearing
+  // window only uses up the closed-window entries it matched.
+  const base =
+    session.fresh || !source
+      ? createEmptySnapshot()
+      : dropRestoredClosedTabs(source, session.mapped);
+  liveSnapshot = base;
+  await chrome.storage.session.set({ [TAB_SNAPSHOT_SESSION_KEY]: base });
+
+  void captureTabSnapshot();
+  return true;
+}
+
+// A browser window appeared. If closed windows are on record this may be one
+// of them coming back (reopened from history, or macOS restoring the session
+// when Chrome is clicked with no windows open), so freeze the snapshot and
+// open a restore window for the tabs about to arrive.
+async function openWindowRestoreIfNeeded(): Promise<void> {
+  const stored = await chrome.storage.session.get(LOOSE_RESTORE_SESSION_KEY);
+  const record = stored[LOOSE_RESTORE_SESSION_KEY] as
+    | LooseRestoreSession
+    | undefined;
+  // No record or an active one: a restore is already due or under way.
+  if (!record || record.active) return;
+
+  const previous = await getLiveSnapshot();
+  if (!previous) return;
+
+  // Retire without capturing: tabs the snapshot hasn't seen yet must stay
+  // unknown to it, since those are the ones the restore is looking for.
+  const frozen = retireClosedWindows(previous, await chrome.tabs.query({}));
+  if (frozen.closedWindows.length === 0) return;
+
+  await writeTabSnapshot(frozen);
+  const session: LooseRestoreSession = {
+    ...EMPTY_RESTORE_PROGRESS,
+    until: Date.now() + WINDOW_RESTORE_WINDOW_MS,
+    active: true,
+    fresh: false,
+  };
+  await chrome.storage.session.set({ [LOOSE_RESTORE_SESSION_KEY]: session });
+  looseRestoreSettled = false;
+}
+
+// Re-bind home pins and loose tabs to restored tabs, one after the other on the
+// shared queue so neither overwrites the other's save.
+function runStartupRestore(): void {
+  void serializeHomePinInstanceMutation(async () => {
+    await runStartupReattach();
+    await runLooseTabRestorePass();
+  }).catch(() => {
+    // Best-effort: the next tab event runs another pass.
+  });
+}
+
+// A tab opened from a tab in an unpinned folder joins that folder, the way a
+// link opened from a grouped tab stays in its group. Only real pages count:
+// Chrome also names the active tab as the opener of a blank new tab (Cmd+T).
+//
+// A link-opened tab usually arrives with no url at all and gets it a moment
+// later, so those wait here, keyed by tab id, for their first url to decide.
+const tabsAwaitingOpenerUrl = new Map<number, number>();
+const OPENER_WAIT_LIMIT = 50;
+
+function noteTabOpener(tab: chrome.tabs.Tab): void {
+  if (typeof tab.id !== 'number' || typeof tab.openerTabId !== 'number') return;
+
+  const url = tab.pendingUrl || tab.url || '';
+  if (isHttpUrl(url)) {
+    void adoptOpenerFolder(tab.id, tab.openerTabId);
+  } else if (url === '' || url === 'about:blank') {
+    if (tabsAwaitingOpenerUrl.size >= OPENER_WAIT_LIMIT) {
+      tabsAwaitingOpenerUrl.clear();
+    }
+    tabsAwaitingOpenerUrl.set(tab.id, tab.openerTabId);
+  }
+}
+
+// The first url a waiting tab reports settles it either way.
+function resolveTabOpener(tabId: number, url: string): void {
+  const openerTabId = tabsAwaitingOpenerUrl.get(tabId);
+  if (openerTabId === undefined) return;
+  if (url === 'about:blank') return;
+
+  tabsAwaitingOpenerUrl.delete(tabId);
+  if (isHttpUrl(url)) void adoptOpenerFolder(tabId, openerTabId);
+}
+
+async function adoptOpenerFolder(
+  tabId: number,
+  openerTabId: number,
+): Promise<void> {
+  const openerKey = String(openerTabId);
+  let adopted = false;
+  await updateStoredState((state) => {
+    const groupId = state.tabGroupMembership?.[openerKey];
+    const spaceId = state.tabSpaces[openerKey];
+    if (!groupId || !spaceId) return state;
+
+    adopted = true;
+    return setTabGroup(assignTabToSpace(state, tabId, spaceId), tabId, groupId);
+  });
+
+  if (adopted) await broadcastPanelState();
+}
+
 async function handleTabRemoved(
   removedTabId: number,
   windowId: number,
@@ -2527,7 +3482,7 @@ async function handleTabReplaced(
   addedTabId: number,
   removedTabId: number,
 ): Promise<void> {
-  await evictMediaTab(removedTabId);
+  await replaceMediaTab(removedTabId, addedTabId);
 
   const state = await loadState();
   const migrated = migrateTabId(state, removedTabId, addedTabId);
@@ -2648,17 +3603,29 @@ chrome.tabs.onAttached.addListener((tabId, attachInfo) => {
     handleTabAttached(tabId, attachInfo.newWindowId),
   );
 });
-chrome.tabs.onCreated.addListener(() => {
+chrome.tabs.onCreated.addListener((tab) => {
   broadcastSoon();
-  void runStartupReattach();
+  runStartupRestore();
+  noteTabOpener(tab);
+});
+chrome.windows.onCreated.addListener(() => {
+  void serializeHomePinInstanceMutation(openWindowRestoreIfNeeded)
+    .catch(() => {
+      // Best-effort: without a restore window the tabs just stay unmatched.
+    })
+    .then(runStartupRestore);
 });
 chrome.tabs.onMoved.addListener(broadcastSoon);
 chrome.tabs.onRemoved.addListener((tabId, removeInfo) => {
-  void evictMediaTab(tabId);
+  tabsAwaitingOpenerUrl.delete(tabId);
+  void forgetMediaTab(tabId);
   if (removeInfo.isWindowClosing) {
+    // The window's tabs are kept by the snapshot (it may be reopened whole),
+    // not listed one by one as recently closed.
     void broadcastPanelState();
     return;
   }
+  void recordClosedTab(tabId);
   void handleTabRemoved(tabId, removeInfo.windowId);
 });
 chrome.tabs.onReplaced.addListener((addedTabId, removedTabId) => {
@@ -2670,27 +3637,158 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   // content script, which only re-reports on change — so ask it to, or a site
   // that keeps playing across pages (Spotify, YouTube Music) would drop out.
   if (changeInfo.url) {
+    resolveTabOpener(tabId, changeInfo.url);
     void evictMediaTab(tabId).then((evicted) => {
       if (evicted) requestMediaReport(tabId);
     });
   }
   broadcastSoon();
-  void runStartupReattach();
+  runStartupRestore();
 });
 
-chrome.commands.onCommand.addListener((command, tab) => {
-  if (command === COPY_CURRENT_URL_COMMAND) {
-    void handleCopyCurrentUrlCommand(tab).catch(() => {
-      void flashActionBadge(tab?.id, 'ERR', '#b91c1c');
+// Open the side panel on its search field. `sidePanel.open` only works inside
+// the shortcut's user gesture, so it has to be called before anything is
+// awaited. A panel that is already open gets the broadcast; one that is only
+// now loading reads the session-storage note when it mounts.
+function handleSearchTabsCommand(tab?: chrome.tabs.Tab): void {
+  const windowId = tab?.windowId;
+  if (typeof windowId !== 'number') return;
+
+  void chrome.sidePanel.open({ windowId }).catch(() => {
+    // Older Chrome, or the gesture expired; the broadcast below still reaches
+    // a panel that is already open.
+  });
+  void chrome.storage.session.set({
+    [PENDING_SEARCH_FOCUS_KEY]: { windowId, at: Date.now() },
+  });
+  void chrome.runtime
+    .sendMessage({ action: 'FOCUS_SEARCH', payload: { windowId } })
+    .catch(() => {
+      // No panel open yet.
     });
+}
+
+/** The space `offset` steps from the window's active one, wrapping around. */
+function spaceAtOffset(
+  state: StoredStateV8,
+  windowId: number | null,
+  offset: number,
+): Space | null {
+  const sortedSpaces = [...state.spaces].sort((a, b) => a.order - b.order);
+  if (sortedSpaces.length < 2) return null;
+
+  const activeSpaceId = getActiveSpace(state, windowId).id;
+  const index = sortedSpaces.findIndex((space) => space.id === activeSpaceId);
+  const count = sortedSpaces.length;
+  return sortedSpaces[(((index + offset) % count) + count) % count];
+}
+
+async function handleSwitchSpaceByOffset(
+  offset: number,
+  windowId?: number | null,
+): Promise<void> {
+  const resolvedWindowId = await resolveWindowId(windowId);
+  const state = await loadReconciledState(await chrome.tabs.query({}));
+  const target = spaceAtOffset(state, resolvedWindowId, offset);
+  if (target) await handleSwitchSpace(target.id, resolvedWindowId);
+}
+
+async function handleMoveTabBySpaceOffset(
+  offset: number,
+  tab?: chrome.tabs.Tab,
+): Promise<void> {
+  const commandTab = await getCommandTab(tab);
+  if (typeof commandTab?.id !== 'number' || isPlaceholderTab(commandTab)) return;
+
+  const windowId = commandTab.windowId ?? null;
+  const state = await loadReconciledState(await chrome.tabs.query({}));
+  const target = spaceAtOffset(state, windowId, offset);
+  if (!target) return;
+
+  const homePin = findHomePinByTabId(
+    state,
+    commandTab.id,
+    getActiveSpace(state, windowId).id,
+  );
+  await handleMoveTabToSpace({
+    spaceId: target.id,
+    windowId,
+    ...(homePin ? { homePinId: homePin.id } : { tabId: commandTab.id }),
+  });
+}
+
+async function handleTogglePinCommand(tab?: chrome.tabs.Tab): Promise<void> {
+  const commandTab = await getCommandTab(tab);
+  if (typeof commandTab?.id !== 'number' || isPlaceholderTab(commandTab)) return;
+
+  const windowId = commandTab.windowId ?? null;
+  const state = await loadState();
+  const homePin = findHomePinByTabId(
+    state,
+    commandTab.id,
+    getActiveSpace(state, windowId).id,
+  );
+
+  // A shortcut is a fresh edit like any other: it supersedes a pending undo.
+  await clearUndo();
+  if (homePin) await handleRemoveHomePins([homePin.id], windowId);
+  else await handleCreateHomePin(commandTab.id, windowId);
+}
+
+async function handleGoHomeCommand(tab?: chrome.tabs.Tab): Promise<void> {
+  const commandTab = await getCommandTab(tab);
+  if (typeof commandTab?.id !== 'number') return;
+
+  const windowId = commandTab.windowId ?? null;
+  const state = await loadState();
+  const homePin = findHomePinByTabId(
+    state,
+    commandTab.id,
+    getActiveSpace(state, windowId).id,
+  );
+  if (homePin) await handleGoHome(homePin.id, windowId);
+}
+
+chrome.commands.onCommand.addListener((command, tab) => {
+  if (command === SEARCH_TABS_COMMAND) {
+    handleSearchTabsCommand(tab);
+    return;
+  }
+
+  const flashError = () => {
+    void flashActionBadge(tab?.id, 'ERR', '#b91c1c');
+  };
+
+  if (command === COPY_CURRENT_URL_COMMAND) {
+    void handleCopyCurrentUrlCommand(tab).catch(flashError);
     return;
   }
 
   const spaceIndex = spaceIndexFromCommand(command);
   if (spaceIndex !== null) {
-    void handleSwitchSpaceByIndex(spaceIndex, tab?.windowId).catch(() => {
-      void flashActionBadge(tab?.id, 'ERR', '#b91c1c');
-    });
+    void handleSwitchSpaceByIndex(spaceIndex, tab?.windowId).catch(flashError);
+    return;
+  }
+
+  switch (command) {
+    case NEXT_SPACE_COMMAND:
+      void handleSwitchSpaceByOffset(1, tab?.windowId).catch(flashError);
+      break;
+    case PREVIOUS_SPACE_COMMAND:
+      void handleSwitchSpaceByOffset(-1, tab?.windowId).catch(flashError);
+      break;
+    case MOVE_TAB_TO_NEXT_SPACE_COMMAND:
+      void handleMoveTabBySpaceOffset(1, tab).catch(flashError);
+      break;
+    case MOVE_TAB_TO_PREVIOUS_SPACE_COMMAND:
+      void handleMoveTabBySpaceOffset(-1, tab).catch(flashError);
+      break;
+    case TOGGLE_PIN_COMMAND:
+      void handleTogglePinCommand(tab).catch(flashError);
+      break;
+    case GO_HOME_COMMAND:
+      void handleGoHomeCommand(tab).catch(flashError);
+      break;
   }
 });
 
@@ -2740,7 +3838,7 @@ chrome.runtime.onStartup.addListener(() => {
   void injectContentScriptIntoOpenTabs();
   void (async () => {
     await openReattachWindow();
-    await runStartupReattach();
+    runStartupRestore();
   })();
   broadcastSoon();
 });
@@ -2754,5 +3852,9 @@ chrome.runtime.onInstalled.addListener(() => {
 // Reconcile once whenever the service worker wakes (idempotent + diff-guarded),
 // since onStartup only fires on browser launch.
 void reconcileSync();
+
+// Likewise for the loose-tab restore: the first wake of a browser session may
+// not be onStartup, and a wake in the middle of a restore window resumes it.
+void settleLooseTabRestore();
 
 chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true });

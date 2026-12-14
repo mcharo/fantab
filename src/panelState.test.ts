@@ -86,6 +86,53 @@ const state: StoredStateV8 = {
 };
 
 describe('buildPanelState', () => {
+  it('marks discarded tabs and lists the active space\'s recently closed tabs', () => {
+    const panelState = buildPanelState({
+      windowId: 1,
+      state,
+      tabs: [
+        tab({ id: 2, index: 0, url: 'https://a.example/', discarded: true }),
+        tab({ id: 1, index: 1, url: 'https://b.example/' }),
+      ],
+      recentlyClosed: [
+        {
+          id: 'here',
+          url: 'https://closed.example/',
+          title: 'Closed',
+          alias: null,
+          spaceId: DEFAULT_SPACE_ID,
+          groupId: null,
+          windowId: 1,
+          index: 0,
+          closedAt: 10,
+        },
+        {
+          id: 'elsewhere',
+          url: 'https://other.example/',
+          title: 'Other',
+          alias: null,
+          spaceId: 'another-space',
+          groupId: null,
+          windowId: 1,
+          index: 0,
+          closedAt: 20,
+        },
+      ],
+    });
+
+    expect(
+      panelState.ungroupedTabs.map((panelTab) => panelTab.isDiscarded),
+    ).toEqual([true, false]);
+    expect(panelState.recentlyClosed).toEqual([
+      {
+        id: 'here',
+        url: 'https://closed.example/',
+        title: 'Closed',
+        closedAt: 10,
+      },
+    ]);
+  });
+
   it('mirrors current-window tabs and layers aliases and home pins on top', () => {
     const panelState = buildPanelState({
       windowId: 1,
@@ -431,13 +478,15 @@ describe('buildPanelState', () => {
     expect(panelState.ungroupedTabs).toHaveLength(0);
   });
 
-  it('defaults activeMedia to null and passes a provided value through', () => {
+  it('defaults to no media and passes provided media through', () => {
     const withoutMedia = buildPanelState({
       windowId: 1,
       state,
       tabs: [],
     });
     expect(withoutMedia.activeMedia).toBeNull();
+    expect(withoutMedia.mediaSources).toEqual([]);
+    expect(withoutMedia.mediaSourcePinned).toBe(false);
 
     const activeMedia = {
       tabId: 2,
@@ -446,18 +495,24 @@ describe('buildPanelState', () => {
       faviconUrl: 'fav.ico',
       isPlaying: true,
       hasVideo: false,
+      videoProtected: false,
       canNext: true,
       canPrev: true,
       volume: 0.5,
       muted: false,
     };
+    const otherMedia = { ...activeMedia, tabId: 3, title: 'Paused elsewhere' };
     const withMedia = buildPanelState({
       windowId: 1,
       state,
       tabs: [],
       activeMedia,
+      mediaSources: [activeMedia, otherMedia],
+      mediaSourcePinned: true,
     });
     expect(withMedia.activeMedia).toEqual(activeMedia);
+    expect(withMedia.mediaSources).toEqual([activeMedia, otherMedia]);
+    expect(withMedia.mediaSourcePinned).toBe(true);
   });
 
   it('marks open tabs with their media playback, leaving the rest null', () => {

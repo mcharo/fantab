@@ -690,18 +690,26 @@ import type { VideoMirrorSignal } from './videoMirror';
 
   // The video picture-in-picture and the mirror act on: the largest eligible
   // one, preferring what's playing.
-  function primaryVideoElement(): HTMLVideoElement | null {
-    const { videos } = classifyPageMedia();
+  function primaryVideoElement(
+    videos: HTMLVideoElement[] = classifyPageMedia().videos,
+  ): HTMLVideoElement | null {
     const playing = videos.filter((video) => !video.paused && !video.ended);
     const pool = playing.length > 0 ? playing : videos;
     if (pool.length === 0) return null;
     return [...pool].sort((a, b) => renderedArea(b) - renderedArea(a))[0];
   }
 
+  // DRM'd video can't be captured: captureStream() throws once the element has
+  // media keys (Disney+, Netflix, Hulu). Picture-in-picture still works.
+  function isProtectedVideo(video: HTMLVideoElement): boolean {
+    return video.mediaKeys != null;
+  }
+
   function buildMediaState(): TabMediaState {
     const page = classifyPageMedia();
     const session = trustedSession(page);
     const primary = primaryMediaElement(page.significant);
+    const primaryVideo = primaryVideoElement(page.videos);
 
     const hasMedia = page.significant.length > 0 || session !== null;
     const isPlaying =
@@ -713,7 +721,8 @@ import type { VideoMirrorSignal } from './videoMirror';
     return {
       hasMedia,
       isPlaying,
-      hasVideo: page.videos.length > 0,
+      hasVideo: primaryVideo !== null,
+      videoProtected: primaryVideo !== null && isProtectedVideo(primaryVideo),
       canNext: !!session?.canNext,
       canPrev: !!session?.canPrev,
       volume: primary ? primary.volume : 1,
@@ -901,6 +910,10 @@ import type { VideoMirrorSignal } from './videoMirror';
     const video = primaryVideoElement();
     if (!video) {
       postMirror({ type: 'error', message: 'No video is playing' });
+      return;
+    }
+    if (isProtectedVideo(video)) {
+      postMirror({ type: 'error', message: 'Protected video can’t be mirrored' });
       return;
     }
 
@@ -1100,7 +1113,7 @@ import type { VideoMirrorSignal } from './videoMirror';
     teardown,
     runMediaCommand,
     setMediaVolume,
-    pictureInPictureTarget: primaryVideoElement,
+    pictureInPictureTarget: () => primaryVideoElement(),
   };
   globalScope[MEDIA_DEBUG_GLOBAL] = mediaDiagnostics;
 

@@ -3,6 +3,7 @@
   import type {
     PanelGroup,
     PanelTab,
+    SearchEntry,
     SectionUnitRef,
     SpaceIcon,
   } from '../../types';
@@ -13,6 +14,7 @@
   import CloseAllBar from './CloseAllBar.svelte';
   import GroupHeader from './GroupHeader.svelte';
   import Icon from './Icon.svelte';
+  import SearchResultRow from './SearchResultRow.svelte';
   import SpaceGlyph from './SpaceGlyph.svelte';
   import TabRow from './TabRow.svelte';
 
@@ -50,7 +52,12 @@
     ) => void;
     onDropMembers: (groupId: string, members: GroupMembers) => void;
     onRemoveMembers: (members: GroupMembers) => void;
-    onDropExternal: (items: { url: string; alias?: string }[]) => void;
+    onDropExternal: (
+      items: { url: string; alias?: string; tabId?: number }[],
+    ) => void;
+    /** Search hits in other spaces and windows, shown below the list. */
+    elsewhere?: SearchEntry[];
+    onActivateElsewhere?: (entry: SearchEntry) => void;
     onCloseGroup: (groupId: string) => void;
     onPinGroup: (groupId: string) => void;
     onUnpinGroup: (groupId: string) => void;
@@ -94,6 +101,8 @@
     onDropMembers,
     onRemoveMembers,
     onDropExternal,
+    elsewhere = [],
+    onActivateElsewhere = () => {},
     onCloseGroup,
     onPinGroup,
     onUnpinGroup,
@@ -199,7 +208,13 @@
         ? readTabDragData(event.dataTransfer)
         : [];
       if (items.length > 0) {
-        onDropExternal(items.map((item) => ({ url: item.url, alias: item.title })));
+        onDropExternal(
+          items.map((item) => ({
+            url: item.url,
+            alias: item.title,
+            tabId: item.tabId,
+          })),
+        );
       }
       return;
     }
@@ -344,7 +359,20 @@
     </div>
   {/if}
 
-  {#if searching && pinnedEntries.length === 0 && unpinnedEntries.length === 0}
+  {#if elsewhere.length > 0}
+    <div class="elsewhere-label">Other spaces and windows</div>
+    <div class="section">
+      {#each elsewhere as entry (entry.key)}
+        <SearchResultRow
+          {entry}
+          selected={selectedKeys.has(entry.key)}
+          onActivate={onActivateElsewhere}
+        />
+      {/each}
+    </div>
+  {/if}
+
+  {#if searching && pinnedEntries.length === 0 && unpinnedEntries.length === 0 && elsewhere.length === 0}
     <div class="empty">No matching tabs</div>
   {/if}
 </div>
@@ -494,6 +522,12 @@
 
   .section-header:hover .section-label {
     color: var(--text-primary);
+  }
+
+  .elsewhere-label {
+    padding: 14px 8px 5px;
+    color: var(--text-secondary);
+    font-size: 12px;
   }
 
   .empty {

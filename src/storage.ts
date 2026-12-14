@@ -838,6 +838,36 @@ export function updateSpaceDetails(
   });
 }
 
+/**
+ * Reorder a space so it lands immediately before/after another. Spaces are
+ * addressed by position (the dock, the switch-space shortcuts), so every
+ * space's `order` is rewritten to its new index.
+ */
+export function moveSpaceRelativeTo(
+  state: StoredStateV8,
+  spaceId: string,
+  targetSpaceId: string,
+  position: 'before' | 'after',
+): StoredStateV8 {
+  if (spaceId === targetSpaceId) return state;
+
+  const sorted = [...state.spaces].sort((a, b) => a.order - b.order);
+  const moving = sorted.find((space) => space.id === spaceId);
+  if (!moving) return state;
+
+  const rest = sorted.filter((space) => space.id !== spaceId);
+  const targetIndex = rest.findIndex((space) => space.id === targetSpaceId);
+  if (targetIndex === -1) return state;
+
+  rest.splice(position === 'after' ? targetIndex + 1 : targetIndex, 0, moving);
+  if (rest.every((space, index) => space === sorted[index])) return state;
+
+  return {
+    ...state,
+    spaces: rest.map((space, index) => ({ ...space, order: index })),
+  };
+}
+
 export function switchSpace(
   state: StoredStateV8,
   spaceId: string,

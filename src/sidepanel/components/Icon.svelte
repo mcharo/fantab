@@ -8,6 +8,7 @@
     | 'x'
     | 'chevron-right'
     | 'chevron-down'
+    | 'chevrons-up-down'
     | 'arrow-down'
     | 'sidebar'
     | 'refresh'
@@ -30,7 +31,9 @@
     | 'folder'
     | 'folder-open'
     | 'folder-dot'
-    | 'trash';
+    | 'trash'
+    | 'history'
+    | 'window';
 
   export type IconName = ControlIconName | SpaceIconId;
 </script>
@@ -71,6 +74,9 @@
     <path d="m9 18 6-6-6-6" />
   {:else if name === 'chevron-down'}
     <path d="m6 9 6 6 6-6" />
+  {:else if name === 'chevrons-up-down'}
+    <path d="m7 15 5 5 5-5" />
+    <path d="m7 9 5-5 5 5" />
   {:else if name === 'arrow-down'}
     <path d="M12 5v14" />
     <path d="m19 12-7 7-7-7" />
@@ -175,6 +181,13 @@
     <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
     <line x1="10" x2="10" y1="11" y2="17" />
     <line x1="14" x2="14" y1="11" y2="17" />
+  {:else if name === 'history'}
+    <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
+    <path d="M3 3v5h5" />
+    <path d="M12 7v5l3 2" />
+  {:else if name === 'window'}
+    <rect width="18" height="16" x="3" y="4" rx="2" />
+    <path d="M3 9h18" />
   {:else if name === 'circle'}
     <circle cx="12" cy="12" r="9" />
   {:else if name === 'diamond'}

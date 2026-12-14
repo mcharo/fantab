@@ -11,6 +11,10 @@
         icon?: SpaceIcon;
         /** Optional leading control icon (e.g. a folder), rendered via Icon. */
         glyph?: IconName;
+        /** Optional leading site favicon (e.g. for a closed tab). */
+        faviconUrl?: string;
+        /** Optional trailing secondary text (e.g. an age, or a shortcut). */
+        hint?: string;
         danger?: boolean;
         disabled?: boolean;
       }
@@ -107,6 +111,24 @@
   }}
 />
 
+{#snippet itemBody(item: Extract<ContextMenuItem, { type: 'action' }>)}
+  {#if item.icon !== undefined}
+    <span class="item-icon"><SpaceGlyph icon={item.icon} size={16} /></span>
+  {:else if item.glyph !== undefined}
+    <span class="item-icon"><Icon name={item.glyph} size={16} /></span>
+  {:else if item.faviconUrl !== undefined}
+    <span class="item-icon">
+      {#if item.faviconUrl}
+        <img class="item-favicon" src={item.faviconUrl} alt="" width="16" height="16" />
+      {/if}
+    </span>
+  {/if}
+  <span class="item-label">{item.label}</span>
+  {#if item.hint}
+    <span class="item-hint">{item.hint}</span>
+  {/if}
+{/snippet}
+
 <div
   class="context-overlay"
   role="presentation"
@@ -166,12 +188,7 @@
                     disabled={sub.disabled}
                     onclick={() => handleSelect(sub)}
                   >
-                    {#if sub.icon !== undefined}
-                      <span class="item-icon"><SpaceGlyph icon={sub.icon} size={16} /></span>
-                    {:else if sub.glyph !== undefined}
-                      <span class="item-icon"><Icon name={sub.glyph} size={16} /></span>
-                    {/if}
-                    {sub.label}
+                    {@render itemBody(sub)}
                   </button>
                 {/if}
               {/each}
@@ -187,12 +204,7 @@
           onmouseenter={() => (openSubmenu = null)}
           onclick={() => handleSelect(item)}
         >
-          {#if item.icon !== undefined}
-            <span class="item-icon"><SpaceGlyph icon={item.icon} size={16} /></span>
-          {:else if item.glyph !== undefined}
-            <span class="item-icon"><Icon name={item.glyph} size={16} /></span>
-          {/if}
-          {item.label}
+          {@render itemBody(item)}
         </button>
       {/if}
     {/each}
@@ -212,6 +224,9 @@
     flex-direction: column;
     gap: 1px;
     min-width: 150px;
+    /* The side panel is narrow: long labels truncate rather than push the menu
+       past the viewport edge. */
+    max-width: min(300px, calc(100vw - 12px));
     padding: 4px;
     border: 1px solid var(--border-color);
     border-radius: var(--radius-md);
@@ -234,8 +249,29 @@
   .item-icon {
     display: flex;
     align-items: center;
+    justify-content: center;
     flex: 0 0 auto;
+    min-width: 16px;
     color: var(--text-secondary);
+  }
+
+  .item-favicon {
+    border-radius: 3px;
+  }
+
+  .item-label {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .item-hint {
+    flex: 0 0 auto;
+    color: var(--text-tertiary);
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
   }
 
   .context-item:hover:not(:disabled) {

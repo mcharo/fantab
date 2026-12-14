@@ -23,6 +23,7 @@ function panelTab(overrides: Partial<PanelTab> & { key: string }): PanelTab {
     hasVideo: false,
     mediaPlayback: null,
     isNativePinned: false,
+    isDiscarded: false,
     isHomePin: false,
     isOpen: true,
     atHome: false,

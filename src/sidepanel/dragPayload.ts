@@ -12,6 +12,12 @@ export interface DragTabPayload {
   url: string;
   /** A user-chosen rename, carried so a sibling fantab can apply it. */
   title?: string;
+  /**
+   * The live tab behind the row, when it's a plain (unpinned) tab. A fantab in
+   * another window of the same profile moves that tab instead of opening a
+   * copy of its url. Only travels in the fantab type, never the link types.
+   */
+  tabId?: number;
 }
 
 function escapeHtml(value: string): string {
@@ -67,13 +73,17 @@ export function readTabDragData(dataTransfer: DataTransfer): DragTabPayload[] {
       if (Array.isArray(parsed)) {
         const items = parsed
           .filter(
-            (entry): entry is { url: string; title?: unknown } =>
+            (entry): entry is { url: string; title?: unknown; tabId?: unknown } =>
               !!entry && typeof entry.url === 'string',
           )
           .filter((entry) => isHttpUrl(entry.url))
           .map((entry) => ({
             url: entry.url,
             title: typeof entry.title === 'string' ? entry.title : undefined,
+            tabId:
+              typeof entry.tabId === 'number' && Number.isInteger(entry.tabId)
+                ? entry.tabId
+                : undefined,
           }));
         if (items.length > 0) return items;
       }

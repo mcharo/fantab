@@ -21,6 +21,7 @@ import {
   moveHomePin,
   moveHomePinRelativeTo,
   moveHomePinToSpace,
+  moveSpaceRelativeTo,
   normalizeState,
   planUnpinnedReorder,
   rememberActiveTabForSpace,
@@ -1808,5 +1809,43 @@ describe('migrateTabId', () => {
   it('returns the same reference when the old id is not referenced', () => {
     const state = discardableState();
     expect(migrateTabId(state, 999, 1000)).toBe(state);
+  });
+});
+
+describe('moveSpaceRelativeTo', () => {
+  const threeSpaces: StoredStateV8 = {
+    ...baseState,
+    spaces: ['a', 'b', 'c'].map((id, order) => ({
+      id,
+      name: id.toUpperCase(),
+      icon: 'circle',
+      createdAt: 1,
+      order,
+      homePins: [],
+      groups: [],
+    })),
+  };
+
+  function orderOf(state: StoredStateV8): string[] {
+    return [...state.spaces]
+      .sort((left, right) => left.order - right.order)
+      .map((space) => space.id);
+  }
+
+  it('moves a space before or after another and reindexes every order', () => {
+    const toFront = moveSpaceRelativeTo(threeSpaces, 'c', 'a', 'before');
+    expect(orderOf(toFront)).toEqual(['c', 'a', 'b']);
+    expect(toFront.spaces.map((space) => space.order).sort()).toEqual([0, 1, 2]);
+
+    const toEnd = moveSpaceRelativeTo(threeSpaces, 'a', 'c', 'after');
+    expect(orderOf(toEnd)).toEqual(['b', 'c', 'a']);
+  });
+
+  it('returns the same state when nothing would move', () => {
+    expect(moveSpaceRelativeTo(threeSpaces, 'a', 'a', 'before')).toBe(threeSpaces);
+    expect(moveSpaceRelativeTo(threeSpaces, 'a', 'b', 'before')).toBe(threeSpaces);
+    expect(moveSpaceRelativeTo(threeSpaces, 'b', 'a', 'after')).toBe(threeSpaces);
+    expect(moveSpaceRelativeTo(threeSpaces, 'a', 'missing', 'after')).toBe(threeSpaces);
+    expect(moveSpaceRelativeTo(threeSpaces, 'missing', 'a', 'after')).toBe(threeSpaces);
   });
 });

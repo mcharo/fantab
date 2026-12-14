@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "fantab",
-  "description": "Custom tab behaviors: rename tabs, pin URLs, and organize with groups",
+  "description": "A side panel for tabs: spaces, home pins, folders, cross-space search, media controls and recent downloads",
   "version": "0.6.10",
   "icons": {
     "16": "icons/icon-16.png",
@@ -49,6 +49,31 @@
         "mac": "Command+Shift+C"
       },
       "description": "Copy current URL"
+    },
+    "search-tabs": {
+      "suggested_key": {
+        "default": "Ctrl+Shift+K",
+        "mac": "Command+Shift+K"
+      },
+      "description": "Search tabs in every space and window"
+    },
+    "next-space": {
+      "description": "Switch to the next space"
+    },
+    "previous-space": {
+      "description": "Switch to the previous space"
+    },
+    "move-tab-to-next-space": {
+      "description": "Move the current tab to the next space"
+    },
+    "move-tab-to-previous-space": {
+      "description": "Move the current tab to the previous space"
+    },
+    "toggle-pin-current-tab": {
+      "description": "Pin or unpin the current tab"
+    },
+    "go-home-current-tab": {
+      "description": "Return the current pin to its home URL"
     },
     "switch-space-1": {
       "description": "Switch to space 1"

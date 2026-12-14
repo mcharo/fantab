@@ -9,6 +9,7 @@ import type {
   StoredStateV8,
 } from './types';
 import { isAtHome } from './lib/url';
+import { closedTabsForSpace, type ClosedTab } from './recentlyClosed';
 import { getActiveSpace } from './storage';
 
 export interface BuildPanelStateInput {
@@ -23,6 +24,12 @@ export interface BuildPanelStateInput {
   mediaPlaybackByTabId?: ReadonlyMap<number, MediaPlayback>;
   /** The media source the player bar controls, resolved by the background. */
   activeMedia?: ActiveMedia | null;
+  /** Every media source in the window, for the player bar's source picker. */
+  mediaSources?: ActiveMedia[];
+  /** Whether the user picked {@link activeMedia}. */
+  mediaSourcePinned?: boolean;
+  /** Every recently closed tab; narrowed to the active space here. */
+  recentlyClosed?: ClosedTab[];
 }
 
 function tabId(tab: chrome.tabs.Tab): number {
@@ -79,6 +86,7 @@ function createOpenPanelTab(
     hasVideo: videoTabIds.has(id),
     mediaPlayback: mediaPlaybackByTabId.get(id) ?? null,
     isNativePinned: !!tab.pinned,
+    isDiscarded: !!tab.discarded,
     isHomePin: !!homePin,
     isOpen: true,
     atHome,
@@ -109,6 +117,7 @@ function createClosedHomePinPanelTab(homePin: HomePin): PanelTab {
     hasVideo: false,
     mediaPlayback: null,
     isNativePinned: false,
+    isDiscarded: false,
     isHomePin: true,
     isOpen: false,
     atHome: false,
@@ -125,6 +134,9 @@ export function buildPanelState({
   videoTabIds = new Set<number>(),
   mediaPlaybackByTabId = new Map<number, MediaPlayback>(),
   activeMedia = null,
+  mediaSources = [],
+  mediaSourcePinned = false,
+  recentlyClosed = [],
 }: BuildPanelStateInput): PanelState {
   const activeSpace = getActiveSpace(state, windowId);
   const isPlaceholder = (tab: chrome.tabs.Tab) =>
@@ -242,6 +254,9 @@ export function buildPanelState({
     unpinnedGroups,
     ungroupedTabs,
     activeMedia,
+    mediaSources,
+    mediaSourcePinned,
+    recentlyClosed: closedTabsForSpace(recentlyClosed, activeSpace.id),
   };
 }
 

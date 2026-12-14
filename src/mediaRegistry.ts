@@ -16,9 +16,13 @@ export interface SerializedMediaRegistry {
   seq: number;
   /** Remembered player-bar target per window key; see {@link selectionKey}. */
   selections?: Array<[string, number]>;
+  /** The source the user picked per window key; see {@link selectionKey}. */
+  pins?: Array<[string, number]>;
 }
 
 export interface PickActiveMediaOptions {
+  /** The tab the user picked in the source picker, if any. */
+  pinnedTabId?: number | null;
   /** The tab the player bar is already following, if any. */
   currentTabId?: number | null;
   /** The window's foreground tab, used as the explicit hand-off signal. */
@@ -52,11 +56,14 @@ function candidateRecord(
  * one used to outrank the tab actually being watched simply by starting more
  * recently. So the order is:
  *
- * 1. The window's foreground tab, when it is playing unmuted — the user looking
+ * 1. The tab the user picked, for as long as it has media. Nothing below
+ *    overrides an explicit choice; while that tab has no media (between videos,
+ *    say) the rest applies and the pick resumes when its media comes back.
+ * 2. The window's foreground tab, when it is playing unmuted — the user looking
  *    at a tab that is making noise is the one unambiguous hand-off signal.
- * 2. The remembered target, while it still has media and either is playing or
+ * 3. The remembered target, while it still has media and either is playing or
  *    nothing else is (so a paused tab doesn't hold the bar hostage).
- * 3. Otherwise the historical rule: playing beats paused, newest beats older.
+ * 4. Otherwise the historical rule: playing beats paused, newest beats older.
  *
  * Returns null when nothing in the window has media. Pure so it can be unit
  * tested.
@@ -66,7 +73,13 @@ export function pickActiveMediaTabId(
   windowId: number | null,
   options: PickActiveMediaOptions = {},
 ): number | null {
-  const { currentTabId = null, activeTabId = null } = options;
+  const {
+    pinnedTabId = null,
+    currentTabId = null,
+    activeTabId = null,
+  } = options;
+
+  if (candidateRecord(records, windowId, pinnedTabId)) return pinnedTabId;
 
   const foreground = candidateRecord(records, windowId, activeTabId);
   if (
@@ -132,6 +145,7 @@ export function buildActiveMedia(
     faviconUrl,
     isPlaying: state.isPlaying,
     hasVideo: state.hasVideo,
+    videoProtected: state.videoProtected,
     canNext: state.canNext,
     canPrev: state.canPrev,
     volume: state.volume,
@@ -144,6 +158,7 @@ function mediaStateEqual(a: TabMediaState, b: TabMediaState): boolean {
     a.hasMedia === b.hasMedia &&
     a.isPlaying === b.isPlaying &&
     a.hasVideo === b.hasVideo &&
+    a.videoProtected === b.videoProtected &&
     a.canNext === b.canNext &&
     a.canPrev === b.canPrev &&
     a.volume === b.volume &&
@@ -156,11 +171,13 @@ function mediaStateEqual(a: TabMediaState, b: TabMediaState): boolean {
 /**
  * In-memory registry of per-tab media state. Lost on service-worker restart;
  * content scripts re-report when their pages resume. Tracks recency so the
- * player bar can follow the most recently played tab.
+ * player bar can follow the most recently played tab, and the source the user
+ * picked for each window so it doesn't have to guess.
  */
 export class MediaRegistry {
   private readonly records = new Map<number, MediaTabRecord>();
   private readonly selections = new Map<string, number>();
+  private readonly pins = new Map<string, number>();
   private seqCounter = 0;
 
   /**
@@ -189,11 +206,45 @@ export class MediaRegistry {
     return changed;
   }
 
+  /**
+   * Drop a tab's media record, for a tab that is still open (it navigated, or
+   * reported that its media is gone). A pick of that tab is kept, so the bar
+   * returns to it once the next page reports media.
+   */
   remove(tabId: number): boolean {
     for (const [key, selected] of this.selections) {
       if (selected === tabId) this.selections.delete(key);
     }
     return this.records.delete(tabId);
+  }
+
+  /**
+   * Drop everything about a tab that no longer exists, including a pick of it.
+   * Returns true when anything was stored for it.
+   */
+  forget(tabId: number): boolean {
+    let changed = this.remove(tabId);
+    for (const [key, pinned] of this.pins) {
+      if (pinned !== tabId) continue;
+      this.pins.delete(key);
+      changed = true;
+    }
+    return changed;
+  }
+
+  /**
+   * Chrome swapped a tab for one with a new id (Memory Saver discarding it).
+   * The old media record is stale, but a pick of the tab follows it to the new
+   * id. Returns true when anything changed.
+   */
+  replaceTab(removedTabId: number, addedTabId: number): boolean {
+    let changed = this.remove(removedTabId);
+    for (const [key, pinned] of this.pins) {
+      if (pinned !== removedTabId) continue;
+      this.pins.set(key, addedTabId);
+      changed = true;
+    }
+    return changed;
   }
 
   get(tabId: number): MediaTabRecord | undefined {
@@ -220,8 +271,44 @@ export class MediaRegistry {
     return true;
   }
 
+  /** The tab the user picked as this window's source, if any. */
+  getPin(windowId: number | null): number | null {
+    return this.pins.get(selectionKey(windowId)) ?? null;
+  }
+
+  /**
+   * Pick (or, with null, stop picking) the source for a window. Returns true
+   * when the stored value changed, so the caller can skip a redundant persist.
+   */
+  pin(windowId: number | null, tabId: number | null): boolean {
+    const key = selectionKey(windowId);
+    const previous = this.pins.get(key) ?? null;
+    if (previous === tabId) return false;
+
+    if (tabId === null) this.pins.delete(key);
+    else this.pins.set(key, tabId);
+
+    return true;
+  }
+
   getRecords(): ReadonlyMap<number, MediaTabRecord> {
     return this.records;
+  }
+
+  /**
+   * Tab ids with media in a window (every window when null), most recently
+   * started first, for the player bar's source picker. Ordered by recency
+   * rather than by what's playing so the list doesn't reshuffle on each pause.
+   */
+  sourceTabIds(windowId: number | null): number[] {
+    return [...this.records]
+      .filter(
+        ([, record]) =>
+          record.state.hasMedia &&
+          (windowId === null || record.windowId === windowId),
+      )
+      .sort(([, a], [, b]) => b.seq - a.seq)
+      .map(([tabId]) => tabId);
   }
 
   /** Tab ids with a video, for the per-row picture-in-picture button. */
@@ -252,6 +339,7 @@ export class MediaRegistry {
       records: [...this.records.entries()],
       seq: this.seqCounter,
       selections: [...this.selections.entries()],
+      pins: [...this.pins.entries()],
     };
   }
 
@@ -266,6 +354,12 @@ export class MediaRegistry {
     if (Array.isArray(data.selections)) {
       for (const [key, tabId] of data.selections) {
         this.selections.set(key, tabId);
+      }
+    }
+    this.pins.clear();
+    if (Array.isArray(data.pins)) {
+      for (const [key, tabId] of data.pins) {
+        this.pins.set(key, tabId);
       }
     }
     if (typeof data.seq === 'number') this.seqCounter = data.seq;

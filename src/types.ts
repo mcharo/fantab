@@ -1,3 +1,5 @@
+import type { ClosedTabSummary } from './recentlyClosed';
+
 export const STORAGE_VERSION = 8;
 export const DEFAULT_SPACE_ID = 'default';
 export const DEFAULT_SPACE_ICON: SpaceIconId = 'circle';
@@ -146,6 +148,11 @@ export interface PanelTab {
    */
   mediaPlayback: MediaPlayback | null;
   isNativePinned: boolean;
+  /**
+   * Chrome unloaded the tab to save memory (Memory Saver, or "Sleep tab"); it
+   * reloads when activated. Shown dimmed.
+   */
+  isDiscarded: boolean;
   isHomePin: boolean;
   isOpen: boolean;
   atHome: boolean;
@@ -178,6 +185,11 @@ export interface TabMediaState {
   isPlaying: boolean;
   /** A visible, ready `<video>` exists, so picture-in-picture can be offered. */
   hasVideo: boolean;
+  /**
+   * That video is DRM-protected (it has `mediaKeys`), so it can go
+   * picture-in-picture but can't be captured for the side panel's mirror.
+   */
+  videoProtected: boolean;
   /** The site registered a MediaSession `nexttrack` handler. */
   canNext: boolean;
   /** The site registered a MediaSession `previoustrack` handler. */
@@ -193,9 +205,9 @@ export interface TabMediaState {
 }
 
 /**
- * The single media source the side panel's player bar controls: the
- * most-recently-playing media tab in the window, resolved against its tab so we
- * can show a label and favicon.
+ * A tab's media as the side panel's player bar shows it, resolved against its
+ * tab for a label and favicon. Describes both the source the bar controls and
+ * the others offered in its source picker.
  */
 export interface ActiveMedia {
   tabId: number;
@@ -204,10 +216,31 @@ export interface ActiveMedia {
   faviconUrl: string;
   isPlaying: boolean;
   hasVideo: boolean;
+  /** See {@link TabMediaState.videoProtected}. */
+  videoProtected: boolean;
   canNext: boolean;
   canPrev: boolean;
   volume: number;
   muted: boolean;
+}
+
+/**
+ * A search hit outside the panel's own list: a tab in another space or window,
+ * or another space's home pin. See src/searchIndex.ts.
+ */
+export interface SearchEntry {
+  key: string;
+  /** The live tab to focus, or null for a pin that isn't open in this window. */
+  tabId: number | null;
+  homePinId: string | null;
+  windowId: number | null;
+  spaceId: string;
+  spaceName: string;
+  spaceIcon: SpaceIcon;
+  title: string;
+  url: string;
+  /** The tab lives in a different window from the panel that's searching. */
+  otherWindow: boolean;
 }
 
 export interface PanelGroup {
@@ -250,4 +283,16 @@ export interface PanelState {
   ungroupedTabs: PanelTab[];
   /** The media source the player bar controls, or null when nothing is playing. */
   activeMedia: ActiveMedia | null;
+  /**
+   * Every tab in the window with media, most recently started first, for the
+   * player bar's source picker. Includes {@link activeMedia}.
+   */
+  mediaSources: ActiveMedia[];
+  /**
+   * Whether {@link activeMedia} is the source the user picked, as opposed to the
+   * one the bar chose to follow on its own.
+   */
+  mediaSourcePinned: boolean;
+  /** Tabs recently closed in the active space, newest first. */
+  recentlyClosed: ClosedTabSummary[];
 }

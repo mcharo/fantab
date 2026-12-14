@@ -2,18 +2,34 @@
   interface Props {
     searchQuery: string;
     searchOpen?: boolean;
+    /**
+     * Bumped by the parent to put the cursor in the search field (the `/` key,
+     * the search shortcut), opening it first when needed.
+     */
+    focusSignal?: number;
+    /** Whether the active space has recently closed tabs to offer. */
+    hasRecentlyClosed?: boolean;
     onSearchChange: (query: string) => void;
+    /** Move from the search field into the results (ArrowDown / Enter). */
+    onSearchKey?: (key: 'ArrowDown' | 'ArrowUp' | 'Enter') => void;
     onOpenSettings: () => void;
+    /** Open the recently-closed list, anchored below the button. */
+    onOpenRecentlyClosed: (x: number, y: number) => void;
     onCollapse: () => void;
   }
 
+  import { tick, untrack } from 'svelte';
   import Icon from './Icon.svelte';
 
   let {
     searchQuery,
     searchOpen = $bindable(false),
+    focusSignal = 0,
+    hasRecentlyClosed = false,
     onSearchChange,
+    onSearchKey,
     onOpenSettings,
+    onOpenRecentlyClosed,
     onCollapse,
   }: Props = $props();
 
@@ -31,6 +47,25 @@
     searchOpen = true;
     requestAnimationFrame(() => searchInput?.focus());
   }
+
+  // Focus as soon as the field exists (not a frame later), so the keys typed
+  // right after the shortcut land in it. An existing query is selected so the
+  // next keystroke replaces it; a fresh field is left alone, or that selection
+  // would swallow the first characters typed.
+  $effect(() => {
+    if (focusSignal === 0) return;
+    const hadQuery = untrack(() => searchQuery.length > 0);
+    searchOpen = true;
+    void tick().then(() => {
+      searchInput?.focus();
+      if (hadQuery) searchInput?.select();
+    });
+  });
+
+  function openRecentlyClosed(event: MouseEvent) {
+    const rect = (event.currentTarget as HTMLElement).getBoundingClientRect();
+    onOpenRecentlyClosed(rect.left, rect.bottom + 4);
+  }
 </script>
 
 <header class="toolbar">
@@ -46,13 +81,24 @@
         class="tool-btn"
         class:active={showSearch}
         onclick={toggleSearch}
-        title={showSearch ? 'Close search' : 'Search tabs'}
+        title={showSearch ? 'Close search' : 'Search tabs (/)'}
       >
         {#if showSearch}
           <Icon name="x" size={17} />
         {:else}
           <Icon name="search" size={17} />
         {/if}
+      </button>
+      <button
+        class="tool-btn"
+        onclick={openRecentlyClosed}
+        disabled={!hasRecentlyClosed}
+        title={hasRecentlyClosed
+          ? 'Recently closed tabs'
+          : 'No recently closed tabs in this space'}
+        aria-label="Recently closed tabs"
+      >
+        <Icon name="history" size={17} />
       </button>
     </div>
   </div>
@@ -71,6 +117,16 @@
           event.stopPropagation();
           searchOpen = false;
           onSearchChange('');
+        } else if (
+          event.key === 'ArrowDown' ||
+          event.key === 'ArrowUp' ||
+          event.key === 'Enter'
+        ) {
+          // Results are driven from the field: arrows move the highlight,
+          // Enter opens it, and typing keeps going without a click.
+          event.preventDefault();
+          event.stopPropagation();
+          onSearchKey?.(event.key);
         }
       }}
     />
@@ -112,9 +168,14 @@
     transition: background 0.12s ease;
   }
 
-  .tool-btn:hover,
+  .tool-btn:hover:not(:disabled),
   .tool-btn.active {
     background: var(--bg-hover);
+  }
+
+  .tool-btn:disabled {
+    cursor: default;
+    opacity: 0.35;
   }
 
   .search {
