@@ -28,6 +28,7 @@
 </script>
 
 <script lang="ts">
+  import { isAimingAt, startAim, type SubmenuAim } from '../submenuAim';
   import Icon from './Icon.svelte';
   import SpaceGlyph from './SpaceGlyph.svelte';
 
@@ -95,6 +96,48 @@
     submenuStyle = `${horizontal} top: ${offsetY}px;`;
   });
 
+  // Diagonal-aim grace (see submenuAim.ts): rows crossed on the way from an
+  // open submenu's trigger to its flyout must not close the submenu.
+  const AIM_IDLE_MS = 250;
+  let aim: SubmenuAim | null = null;
+  let aimTimer: ReturnType<typeof setTimeout> | undefined;
+
+  function clearAim() {
+    aim = null;
+    clearTimeout(aimTimer);
+  }
+
+  $effect(() => clearAim);
+
+  /** The pointer is over a top-level row that wants `target` (a submenu index,
+      or null for a plain row) to be the open submenu. */
+  function hoverRow(target: number | null, event: PointerEvent) {
+    clearTimeout(aimTimer);
+
+    if (
+      target !== openSubmenu &&
+      aim &&
+      submenuEl &&
+      isAimingAt(
+        aim,
+        submenuEl.getBoundingClientRect(),
+        event.clientX,
+        event.clientY,
+      )
+    ) {
+      // Passing through on the way to the flyout. Only hand over to this row
+      // if the pointer comes to rest on it.
+      aimTimer = setTimeout(() => {
+        aim = null;
+        openSubmenu = target;
+      }, AIM_IDLE_MS);
+      return;
+    }
+
+    openSubmenu = target;
+    aim = target === null ? null : startAim(event.clientX, event.clientY);
+  }
+
   function handleSelect(item: ContextMenuItem) {
     if (item.type !== 'action' || item.disabled) return;
     onClose();
@@ -157,12 +200,21 @@
             aria-haspopup="menu"
             aria-expanded={openSubmenu === index}
             disabled={item.disabled}
-            onmouseenter={() => {
-              if (!item.disabled) openSubmenu = index;
+            onpointerenter={(event) => {
+              if (!item.disabled) hoverRow(index, event);
+            }}
+            onpointermove={(event) => {
+              // The last spot on the open trigger is where a move toward the
+              // flyout starts from.
+              if (openSubmenu === index) {
+                aim = startAim(event.clientX, event.clientY);
+              }
             }}
             onclick={(event) => {
               event.stopPropagation();
-              if (!item.disabled) openSubmenu = openSubmenu === index ? null : index;
+              if (item.disabled) return;
+              clearAim();
+              openSubmenu = openSubmenu === index ? null : index;
             }}
           >
             <span class="submenu-label">{item.label}</span>
@@ -176,6 +228,7 @@
               class="context-menu submenu-flyout"
               role="menu"
               style={submenuStyle}
+              onpointerenter={clearAim}
             >
               {#each item.items as sub, subIndex (subIndex)}
                 {#if sub.type === 'separator'}
@@ -201,7 +254,7 @@
           class:danger={item.danger}
           role="menuitem"
           disabled={item.disabled}
-          onmouseenter={() => (openSubmenu = null)}
+          onpointermove={(event) => hoverRow(null, event)}
           onclick={() => handleSelect(item)}
         >
           {@render itemBody(item)}
